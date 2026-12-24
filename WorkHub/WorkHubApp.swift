@@ -28,6 +28,7 @@ struct WorkHubRootView: View {
     /// 状态栏安全区高度（扫码页 ignoresSafeArea 会让容器安全区失效，
     /// 故从窗口读取真实值，仓储/鸿讯工具栏据此避开状态栏）。
     @State private var topInset: CGFloat = 54
+    @State private var bottomInset: CGFloat = 34
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
@@ -37,61 +38,67 @@ struct WorkHubRootView: View {
     ]
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            // 各软件常驻（返回主页再进不刷新），但主页时整层透明且不拦截触摸，
-            // 主页盖在最上层，避免常驻视图白底遮挡主页导致空白。
-            ZStack {
-                if visited.contains(0) {
-                    VWMSContentView()
-                        .padding(.top, topInset)
-                        .opacity(activeApp == 0 ? 1 : 0)
-                        .allowsHitTesting(activeApp == 0)
-                        .accessibilityHidden(activeApp != 0)
+        // 根视图整屏布局，安全区只在这里手动加一次：
+        // 仓储/预调表/鸿讯顶部留状态栏高度、底部留 Home 指示条高度，
+        // 扫码页全屏（其顶部栏自己按 topInset 定位）。避免各模块
+        // 再叠加系统安全区造成顶部大片空白。
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                ZStack {
+                    if visited.contains(0) {
+                        VWMSContentView(onHome: { activeApp = nil })
+                            .padding(.top, topInset)
+                            .padding(.bottom, bottomInset)
+                            .opacity(activeApp == 0 ? 1 : 0)
+                            .allowsHitTesting(activeApp == 0)
+                            .accessibilityHidden(activeApp != 0)
+                    }
+                    if visited.contains(1) {
+                        ScannerRootView(onHome: { activeApp = nil }, topInset: topInset)
+                            .opacity(activeApp == 1 ? 1 : 0)
+                            .allowsHitTesting(activeApp == 1)
+                            .accessibilityHidden(activeApp != 1)
+                    }
+                    if visited.contains(2) {
+                        YuDiaoBiaoContentView(onHome: { activeApp = nil })
+                            .padding(.top, topInset)
+                            .padding(.bottom, bottomInset)
+                            .opacity(activeApp == 2 ? 1 : 0)
+                            .allowsHitTesting(activeApp == 2)
+                            .accessibilityHidden(activeApp != 2)
+                    }
+                    if visited.contains(3) {
+                        HongXunContentView(onHome: { activeApp = nil })
+                            .padding(.top, topInset)
+                            .padding(.bottom, bottomInset)
+                            .opacity(activeApp == 3 ? 1 : 0)
+                            .allowsHitTesting(activeApp == 3)
+                            .accessibilityHidden(activeApp != 3)
+                    }
                 }
-                if visited.contains(1) {
-                    ScannerRootView()
-                        .opacity(activeApp == 1 ? 1 : 0)
-                        .allowsHitTesting(activeApp == 1)
-                        .accessibilityHidden(activeApp != 1)
-                }
-                if visited.contains(2) {
-                    YuDiaoBiaoContentView()
-                        .opacity(activeApp == 2 ? 1 : 0)
-                        .allowsHitTesting(activeApp == 2)
-                        .accessibilityHidden(activeApp != 2)
-                }
-                if visited.contains(3) {
-                    HongXunContentView()
-                        .padding(.top, topInset)
-                        .opacity(activeApp == 3 ? 1 : 0)
-                        .allowsHitTesting(activeApp == 3)
-                        .accessibilityHidden(activeApp != 3)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .opacity(activeApp == nil ? 0 : 1)
-            .allowsHitTesting(activeApp != nil)
-            .zIndex(0)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .opacity(activeApp == nil ? 0 : 1)
+                .allowsHitTesting(activeApp != nil)
+                .zIndex(0)
 
-            homeView
-                .opacity(activeApp == nil ? 1 : 0)
-                .allowsHitTesting(activeApp == nil)
-                .accessibilityHidden(activeApp != nil)
-                .zIndex(1)
-
-            if activeApp != nil {
-                homeButton
-                    .zIndex(2)
+                homeView
+                    .padding(.top, topInset)
+                    .padding(.bottom, bottomInset)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .opacity(activeApp == nil ? 1 : 0)
+                    .allowsHitTesting(activeApp == nil)
+                    .accessibilityHidden(activeApp != nil)
+                    .zIndex(1)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
+        .ignoresSafeArea()
         .background(Color.white)
-        // 主页/仓储/预调表强制浅色白底，不闪黑；扫码页保持原样。
         .preferredColorScheme(activeApp == 1 ? nil : .light)
         .gesture(edgeBackGesture)
         .onAppear { applyWindowStyle() }
         .onChange(of: activeApp) { _, newValue in
             applyWindowStyle()
-            // index -1 表示在主页，扫码相机据此停/启
             NotificationCenter.default.post(
                 name: Notification.Name("WorkHub.tabChanged"),
                 object: nil,
@@ -111,6 +118,7 @@ struct WorkHubRootView: View {
                 if window.safeAreaInsets.top > 0 {
                     topInset = window.safeAreaInsets.top
                 }
+                bottomInset = window.safeAreaInsets.bottom
             }
         }
     }
@@ -167,43 +175,6 @@ struct WorkHubRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.white)
         .preferredColorScheme(.light)
-    }
-
-    // MARK: - 悬浮主页按钮（返回主页）
-
-    /// 无背景文字按钮，悬浮在左上角状态栏下方可点区域，不占内容、不挡各软件自身按钮。
-    private var homeButton: some View {
-        Button {
-            activeApp = nil
-        } label: {
-            HStack(spacing: 2) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("主页")
-                    .font(.system(size: 13, weight: .semibold))
-            }
-            // 不要背景底色，只要文字；轻微阴影保证扫码画面上看得清。
-            .foregroundStyle(Color.teal)
-            .shadow(color: .white.opacity(0.9), radius: 3)
-            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-            .padding(.horizontal, 8)
-            .frame(minWidth: 64, minHeight: activeApp == 1 ? 32 : 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.leading, 4)
-        // 按模块错开不重叠：扫码页在状态栏区、今日已扫胶囊上方；
-        // 预调表在腾讯文档房子图标行下方；仓储/鸿讯在工具栏行左留白处。
-        .padding(.top, homeButtonTopPadding)
-        .accessibilityLabel("返回主页")
-    }
-
-    private var homeButtonTopPadding: CGFloat {
-        switch activeApp {
-        case 1: return 0
-        case 2: return topInset + 48
-        default: return topInset + 2
-        }
     }
 
     /// 左边缘右滑返回主页
