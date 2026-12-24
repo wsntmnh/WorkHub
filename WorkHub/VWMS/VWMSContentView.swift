@@ -2935,23 +2935,6 @@ struct VWMSContentView: View {
     private var toolbar: some View {
         HStack(spacing: 2) {
             Button {
-                onHome()
-            } label: {
-                HStack(spacing: 2) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("主页")
-                        .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .fixedSize()
-                .foregroundStyle(Color.teal)
-                .frame(height: 44)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("返回主页")
-
-            Button {
                 model.goBack()
             } label: {
                 Image(systemName: "chevron.left")
