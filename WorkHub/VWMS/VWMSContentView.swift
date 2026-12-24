@@ -148,6 +148,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 本次扫码是否由点 VIN 框触发（取消后下一次点框放行手输）。
     private var vinTapScanActive = false
     private var lastVinTapScanAt: Date?
+    /// 原生侧扫码抑制截止：识别填入后一段时间内网页 VIN 拦截请求一律忽略。
+    /// 抑制只存网页 JS 时页面跳转/重载就丢失（新文档 suppressUntil=0），
+    /// 页面自动聚焦 VIN 框即误判重开扫码——循环根因之一，故原生再加一道。
+    private var vinTapSuppressUntil: Date?
     /// 下线扫描成功监听：每次扫码一个 token，新扫码/关开关使旧监听失效，
     /// 保证每次扫码最多自动进一次下线驳运。
     private var offlineScanToken = 0
@@ -902,6 +906,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 // 填入完成后续抑制窗口：页面响应后自动聚焦 VIN 框
                 // （准备下一辆）不重开扫码，真实点按不受影响。
                 if code == "confirmed" || code == "filled" {
+                    self.vinTapSuppressUntil = Date().addingTimeInterval(2.5)
                     self.webView.evaluateJavaScript(
                         "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000);",
                         completionHandler: nil)
@@ -1349,6 +1354,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var awaitingTimer = null;
           var lastPointerAt = 0;
           var suppressUntil = 0;
+          var hardSuppressUntil = 0;
           function setAwaiting(){
             awaiting = true;
             if (awaitingTimer) clearTimeout(awaitingTimer);
@@ -1366,6 +1372,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           // 不得误判为用户点 VIN 框而重开扫码（循环）。真实点按不受影响。
           window.__vwmsVinTapSuppress = function(ms){
             suppressUntil = Date.now() + (ms || 5000);
+            // 硬抑制 2.5 秒：连真实指针事件也挡（扫码页关闭动画期间
+            // 落到网页的点按/延迟 click 曾绕过抑制重开扫码）；过后真实
+            // 用户再点 VIN 框正常开扫码。程序事件/focusin 挡满 suppressUntil。
+            hardSuppressUntil = Date.now() + 2500;
             clearAwaiting();
           };
           function isVinInput(el){
@@ -1427,6 +1437,15 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
             // 不是用户点按，永不触发扫码。
             if (e && !e.isTrusted) return false;
+            if (Date.now() < hardSuppressUntil) {
+              var hel = findVinInput(target, e && e.clientX, e && e.clientY);
+              if (hel) {
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                try { hel.blur(); } catch(err) {}
+                return true;
+              }
+              return false;
+            }
             // 抑制窗口内的 focusin 是填入时 target.focus() 或页面
             // 自动聚焦触发的：失焦防键盘弹出，不重开扫码。
             // 真实用户点按（isTrusted 指针事件）不走这里，随时可扫。
@@ -1455,11 +1474,18 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           }
           ['pointerdown', 'touchstart', 'click', 'touchend', 'mouseup'].forEach(function(type){
             document.addEventListener(type, function(e){
-              lastPointerAt = Date.now();
-              handle(e.target, e);
+              if (handle(e.target, e)) lastPointerAt = Date.now();
             }, true);
           });
           document.addEventListener('focusin', function(e){
+            // 抑制窗口内自动聚焦先失焦防键盘/重开，不受 lastPointerAt 影响
+            // （合成确认点击也会刷新 lastPointerAt，曾让自动聚焦漏过）。
+            if (Date.now() < suppressUntil) {
+              if (handle(e.target, null)) {
+                try { e.target.blur(); } catch(err) {}
+              }
+              return;
+            }
             // 指针事件已处理过的聚焦不重复拦截；纯键盘/程序聚焦才走这里。
             if (Date.now() - lastPointerAt < 800) return;
             if (handle(e.target, null)) {
@@ -1480,6 +1506,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     func handleVinTapScanRequest() {
         guard vinTapScanEnabled else { return }
         let now = Date()
+        // 原生抑制门：识别填入后窗口内网页请求一律忽略（页面跳转丢
+        // JS 抑制、自动聚焦误发请求都挡住）；悬浮扫码按钮不走这里。
+        if let until = vinTapSuppressUntil, now < until { return }
         if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
         lastVinTapScanAt = now
         vinTapScanActive = true
@@ -1491,6 +1520,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     func scanCompleted() {
         vinTapScanActive = false
         lastVinTapScanAt = nil
+        vinTapSuppressUntil = Date().addingTimeInterval(4)
         webView.evaluateJavaScript(
             "window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
             completionHandler: nil)
@@ -2049,6 +2079,15 @@ extension VWMSWebViewModel: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncState()
         pushVinTapScanSetting()
+        // 页面跳转/重载后 JS 抑制丢失：原生抑制未到期时给新文档补上。
+        if let until = vinTapSuppressUntil {
+            let remain = until.timeIntervalSinceNow
+            if remain > 0 {
+                webView.evaluateJavaScript(
+                    "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(\(Int(remain * 1000)));",
+                    completionHandler: nil)
+            }
+        }
         scheduleAutoFillRetries()
         checkPendingCredentialSave()
     }
