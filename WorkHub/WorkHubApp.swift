@@ -339,6 +339,12 @@ struct WorkHubRootView: View {
             .padding(.horizontal, 20)
 
             Spacer()
+
+            // 主页底部显示软件版本号，自动读取不写死
+            Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 28)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.white)
