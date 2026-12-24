@@ -187,17 +187,23 @@ struct WorkHubRootView: View {
             .shadow(color: .white.opacity(0.9), radius: 3)
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
             .padding(.horizontal, 8)
-            // 点击热区至少 44pt 高，状态栏下方可点区域（不进状态栏，
-            // 之前贴在时间位置点不到）。
-            .frame(minWidth: 64, minHeight: 44)
+            .frame(minWidth: 64, minHeight: activeApp == 1 ? 32 : 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .padding(.leading, 4)
-        // 扫码页全屏，按钮留在状态栏区；其余在状态栏下方工具栏行，
-        // 不与时间重叠且可点。
-        .padding(.top, activeApp == 1 ? 2 : topInset + 2)
+        // 按模块错开不重叠：扫码页在状态栏区、今日已扫胶囊上方；
+        // 预调表在腾讯文档房子图标行下方；仓储/鸿讯在工具栏行左留白处。
+        .padding(.top, homeButtonTopPadding)
         .accessibilityLabel("返回主页")
+    }
+
+    private var homeButtonTopPadding: CGFloat {
+        switch activeApp {
+        case 1: return 0
+        case 2: return topInset + 48
+        default: return topInset + 2
+        }
     }
 
     /// 左边缘右滑返回主页
