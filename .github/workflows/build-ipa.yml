@@ -1,0 +1,46 @@
+name: Build IPA (unsigned)
+
+# 未签名 IPA，交给 Sideloadly / AltStore 自签。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          ls /Applications | grep -i Xcode || true
+          NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$NEWEST" ]; then sudo xcode-select -s "$NEWEST"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Restore script permissions
+        # Contents API 上传会丢掉可执行位，构建前恢复。
+        run: chmod +x scripts/*.sh
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -list -project WorkHub.xcodeproj
+
+      - name: Verify clean
+        run: bash scripts/verify-clean.sh
+
+      - name: Build IPA
+        run: bash scripts/build-ipa.sh
+
+      - name: Upload unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorkHub-unsigned-ipa
+          path: build/WorkHub-unsigned.ipa
+          retention-days: 30
