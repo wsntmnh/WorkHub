@@ -2484,7 +2484,11 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
             self.sessionQueue.async { [session = self.session] in
                 if session.isRunning { session.stopRunning() }
             }
+            // 先回调填入，再由扫码页自己强制关闭，不只依赖 SwiftUI
+            // fullScreenCover 状态（常驻视图层级下状态关闭可能失效，
+            // 表现为扫到后卡在扫码页不退出）。
             self.onScan?(value, method)
+            self.dismiss(animated: true)
         }
     }
 
@@ -2624,6 +2628,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
             if session.isRunning { session.stopRunning() }
         }
         onCancel?()
+        dismiss(animated: true)
     }
 
     @objc private func torchTapped() {
@@ -2652,7 +2657,10 @@ struct ScannerView: UIViewControllerRepresentable {
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {
+        uiViewController.onScan = onScan
+        uiViewController.onCancel = onCancel
+    }
 }
 
 // MARK: - 主界面
