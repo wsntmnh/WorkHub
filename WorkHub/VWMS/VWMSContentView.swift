@@ -245,6 +245,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                          injectionTime: .atDocumentEnd,
                          forMainFrameOnly: false))
         webView = WKWebView(frame: .zero, configuration: config)
+        // 强制浅色白底：刚打开顶部不要黑底，立即生效。
+        webView.overrideUserInterfaceStyle = .light
+        webView.backgroundColor = .white
+        webView.scrollView.backgroundColor = .white
         super.init()
         // 旧版记住的路由可能带过期 token 参数，启动时统一清洗，
         // 避免快捷跳转带过期参数被踢回登录页。
@@ -2202,8 +2206,16 @@ extension VWMSWebViewModel: WKScriptMessageHandler {
 
 struct WebViewContainer: UIViewRepresentable {
     let webView: WKWebView
-    func makeUIView(context: Context) -> WKWebView { webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func makeUIView(context: Context) -> WKWebView {
+        webView.overrideUserInterfaceStyle = .light
+        webView.backgroundColor = .white
+        return webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if uiView.overrideUserInterfaceStyle != .light {
+            uiView.overrideUserInterfaceStyle = .light
+        }
+    }
 }
 
 // MARK: - 原生扫码
@@ -2664,6 +2676,8 @@ struct VWMSContentView: View {
                 scanButton
             }
         }
+        .background(Color.white)
+        .preferredColorScheme(.light)
         .overlay(alignment: .top) {
             if model.isLoading {
                 ProgressView()
