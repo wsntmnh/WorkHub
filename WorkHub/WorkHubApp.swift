@@ -54,7 +54,20 @@ final class HubModel: ObservableObject {
         activeApp = id
     }
 
+    /// 收起键盘：编辑状态（预调表单元格/仓储输入框/扫码设置）下
+    /// 第一响应者在将被隐藏的软件层里，不主动收键盘的话返回主页后
+    /// 键盘还占着下半屏、主页布局被顶走，表现为白界面。
+    func dismissKeyboard() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.endEditing(true)
+            }
+        }
+    }
+
     func goHome() {
+        dismissKeyboard()
         // 无动画一次性复位，避免滑出动画与状态切换互相打架卡在白屏。
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -147,10 +160,13 @@ struct WorkHubRootView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
+        // 键盘弹出/收起不改变根布局，编辑后返回主页四卡片位置不变
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(Color.white)
         .preferredColorScheme(model.activeApp == 1 ? nil : .light)
         .onAppear { applyWindowStyle(); installEdgePan() }
-        .onChange(of: model.activeApp) { _, _ in
+        .onChange(of: model.activeApp) { _, newValue in
+            if newValue == nil { model.dismissKeyboard() }
             applyWindowStyle()
             installEdgePan()
         }
@@ -260,7 +276,11 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
         let width = pan.view?.bounds.width ?? 390
         let dx = pan.translation(in: pan.view).x
         switch pan.state {
-        case .began, .changed:
+        case .began:
+            // 编辑中右滑：先收键盘，跟手过渡时主页不被键盘顶走
+            model.dismissKeyboard()
+            model.dragOffset = min(max(dx, 0), width)
+        case .changed:
             model.dragOffset = min(max(dx, 0), width)
         case .ended:
             // 滑过 1/3 屏或快速甩动：滑出完成回主页；否则回弹
