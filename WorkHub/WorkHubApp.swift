@@ -154,10 +154,8 @@ struct WorkHubRootView: View {
             // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
             // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
             .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
-            // 右滑过渡（Ws 选「缩小淡出」）：软件页跟手右移的同时
-            // 缩小并淡出，主页在底下露出；滑不够回弹恢复原样。
-            .scaleEffect(1 - 0.15 * min(max(model.dragOffset / max(model.screenWidth, 1), 0), 1))
-            .opacity(1 - 0.4 * min(max(model.dragOffset / max(model.screenWidth, 1), 0), 1))
+            // 右滑过渡：简单跟手右移露出主页（系统返回式），
+            // 不缩小不淡出；滑不够回弹恢复原样。
             .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
             .allowsHitTesting(model.activeApp != nil)
             // 常驻保证：四个模块首次进入后视图与 @StateObject 模型
