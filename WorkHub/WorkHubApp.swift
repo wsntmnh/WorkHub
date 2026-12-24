@@ -1,3 +1,4 @@
+import AudioToolbox
 import SwiftUI
 import UIKit
 
@@ -264,6 +265,9 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
         case .ended:
             // 滑过 1/3 屏或快速甩动：滑出完成回主页；否则回弹
             if dx > width * 0.33 || (dx > 60 && pan.velocity(in: pan.view).x > 500) {
+                // 右滑成功回主页：轻提示音 + 震动；滑不够回弹不响
+                AudioServicesPlaySystemSound(1105)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.easeOut(duration: 0.22)) {
                     model.dragOffset = width
                 }
