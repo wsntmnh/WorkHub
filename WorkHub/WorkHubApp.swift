@@ -48,7 +48,12 @@ final class HubModel: ObservableObject {
     /// 窗口级左边缘右滑手势目标，模型持有防释放。
     let edgePanTarget = EdgePanTarget()
 
+    /// 导航代次：延迟执行的回主页只认发起时的代次，
+    /// 期间重新进入软件则作废，避免刚进软件又被踢回主页/状态错乱。
+    private(set) var navGeneration = 0
+
     func open(_ id: Int) {
+        navGeneration += 1
         visited.insert(id)
         dragOffset = 0
         activeApp = id
@@ -67,6 +72,7 @@ final class HubModel: ObservableObject {
     }
 
     func goHome() {
+        navGeneration += 1
         dismissKeyboard()
         // 无动画一次性复位，避免滑出动画与状态切换互相打架卡在白屏。
         var transaction = Transaction()
@@ -89,78 +95,66 @@ struct WorkHubRootView: View {
     ]
 
     var body: some View {
-        // 根视图整屏布局，安全区只在这里手动加一次，避免各模块
-        // 再叠加系统安全区造成顶部大片空白。
-        GeometryReader { geo in
-            let contentTop = max(model.topInset - 20, 38)
-            let progress = geo.size.width > 0
-                ? min(max(model.dragOffset / geo.size.width, 0), 1) : 0
-            ZStack {
-                // 主页层常驻渲染在软件层底下，永远不透明：
-                // 右滑跟手时主页四卡片真实露出，不会白屏。
-                homeView
-                    .padding(.top, contentTop)
-                    .padding(.bottom, model.bottomInset)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.white)
-                    .offset(x: model.activeApp == nil ? 0 : -30 + 30 * progress)
-                    .overlay {
-                        // 软件盖住主页时压暗，右滑露出时逐渐变亮
-                        if model.activeApp != nil {
-                            Color.black.opacity(0.15 * (1 - progress))
-                                .ignoresSafeArea()
-                        }
-                    }
-                    .allowsHitTesting(model.activeApp == nil && model.dragOffset == 0)
-                    .accessibilityHidden(model.activeApp != nil)
-                    .zIndex(0)
-
-                // 当前软件在上层，跟手右移；回主页后整层透明且不拦截触摸，
-                // 主页卡片可点。各软件常驻不销毁，状态/登录态保留。
-                ZStack {
-                    if model.visited.contains(0) {
-                        VWMSContentView(onHome: { model.goHome() })
-                            .padding(.top, contentTop)
-                            .padding(.bottom, model.bottomInset)
-                            .opacity(model.activeApp == 0 ? 1 : 0)
-                            .allowsHitTesting(model.activeApp == 0)
-                            .accessibilityHidden(model.activeApp != 0)
-                    }
-                    if model.visited.contains(1) {
-                        ScannerRootView(onHome: { model.goHome() }, topInset: model.topInset)
-                            .opacity(model.activeApp == 1 ? 1 : 0)
-                            .allowsHitTesting(model.activeApp == 1)
-                            .accessibilityHidden(model.activeApp != 1)
-                    }
-                    if model.visited.contains(2) {
-                        YuDiaoBiaoContentView(onHome: { model.goHome() })
-                            .padding(.top, contentTop)
-                            .padding(.bottom, model.bottomInset)
-                            .opacity(model.activeApp == 2 ? 1 : 0)
-                            .allowsHitTesting(model.activeApp == 2)
-                            .accessibilityHidden(model.activeApp != 2)
-                    }
-                    if model.visited.contains(3) {
-                        HongXunContentView(onHome: { model.goHome() })
-                            .padding(.top, contentTop)
-                            .padding(.bottom, model.bottomInset)
-                            .opacity(model.activeApp == 3 ? 1 : 0)
-                            .allowsHitTesting(model.activeApp == 3)
-                            .accessibilityHidden(model.activeApp != 3)
-                    }
-                }
+        // 根导航单一状态来源 model.activeApp，结构刻意简单：
+        // - 主页层永远渲染；activeApp==nil 时主页在最上层（zIndex 2），
+        //   任何路径回主页都保证四卡片显示可点，不会被软件层/键盘层盖住。
+        // - 软件层常驻保留登录态，activeApp!=nil 时在主页之上跟手右移，
+        //   右滑时底下主页真实露出；软件层不设白色背景，避免透明度/位移
+        //   状态异常时整屏白。
+        // - 不用 GeometryReader 定尺寸（键盘弹出会改变其高度、把主页
+        //   卡片顶出屏幕表现为白界面），只用全屏 frame + 手动安全区内边距。
+        let contentTop = max(model.topInset - 20, 38)
+        ZStack {
+            homeView
+                .padding(.top, contentTop)
+                .padding(.bottom, model.bottomInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
-                .offset(x: model.dragOffset)
-                .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
-                .opacity(model.activeApp == nil ? 0 : 1)
-                .allowsHitTesting(model.activeApp != nil)
-                .zIndex(1)
+                .allowsHitTesting(model.activeApp == nil)
+                .accessibilityHidden(model.activeApp != nil)
+                .zIndex(model.activeApp == nil ? 2 : 0)
+
+            ZStack {
+                if model.visited.contains(0) {
+                    VWMSContentView(onHome: { model.goHome() })
+                        .padding(.top, contentTop)
+                        .padding(.bottom, model.bottomInset)
+                        .opacity(model.activeApp == 0 ? 1 : 0)
+                        .allowsHitTesting(model.activeApp == 0)
+                        .accessibilityHidden(model.activeApp != 0)
+                }
+                if model.visited.contains(1) {
+                    ScannerRootView(onHome: { model.goHome() }, topInset: model.topInset)
+                        .opacity(model.activeApp == 1 ? 1 : 0)
+                        .allowsHitTesting(model.activeApp == 1)
+                        .accessibilityHidden(model.activeApp != 1)
+                }
+                if model.visited.contains(2) {
+                    YuDiaoBiaoContentView(onHome: { model.goHome() })
+                        .padding(.top, contentTop)
+                        .padding(.bottom, model.bottomInset)
+                        .opacity(model.activeApp == 2 ? 1 : 0)
+                        .allowsHitTesting(model.activeApp == 2)
+                        .accessibilityHidden(model.activeApp != 2)
+                }
+                if model.visited.contains(3) {
+                    HongXunContentView(onHome: { model.goHome() })
+                        .padding(.top, contentTop)
+                        .padding(.bottom, model.bottomInset)
+                        .opacity(model.activeApp == 3 ? 1 : 0)
+                        .allowsHitTesting(model.activeApp == 3)
+                        .accessibilityHidden(model.activeApp != 3)
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(x: model.activeApp == nil ? 0 : model.dragOffset)
+            .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
+            .opacity(model.activeApp == nil ? 0 : 1)
+            .allowsHitTesting(model.activeApp != nil)
+            .zIndex(1)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
-        // 键盘弹出/收起不改变根布局，编辑后返回主页四卡片位置不变
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(Color.white)
         .preferredColorScheme(model.activeApp == 1 ? nil : .light)
@@ -204,10 +198,14 @@ struct WorkHubRootView: View {
             for window in windowScene.windows {
                 window.overrideUserInterfaceStyle = style
                 if model.activeApp != 1 { window.backgroundColor = .white }
-                if window.safeAreaInsets.top > 0 {
+                // 只在变化时赋值，避免视图更新中反复改 @Published 触发重绘循环
+                if window.safeAreaInsets.top > 0,
+                   abs(model.topInset - window.safeAreaInsets.top) > 0.5 {
                     model.topInset = window.safeAreaInsets.top
                 }
-                model.bottomInset = window.safeAreaInsets.bottom
+                if abs(model.bottomInset - window.safeAreaInsets.bottom) > 0.5 {
+                    model.bottomInset = window.safeAreaInsets.bottom
+                }
             }
         }
     }
@@ -291,8 +289,10 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
                 withAnimation(.easeOut(duration: 0.22)) {
                     model.dragOffset = width
                 }
+                let generation = model.navGeneration
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.23) { [weak model] in
-                    model?.goHome()
+                    guard let model, model.navGeneration == generation else { return }
+                    model.goHome()
                 }
             } else {
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
