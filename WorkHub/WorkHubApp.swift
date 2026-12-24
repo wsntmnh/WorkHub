@@ -37,56 +37,56 @@ struct WorkHubRootView: View {
     ]
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .topLeading) {
+            // 各软件常驻（返回主页再进不刷新），但主页时整层透明且不拦截触摸，
+            // 主页盖在最上层，避免常驻视图白底遮挡主页导致空白。
+            ZStack {
+                if visited.contains(0) {
+                    VWMSContentView()
+                        .padding(.top, topInset)
+                        .opacity(activeApp == 0 ? 1 : 0)
+                        .allowsHitTesting(activeApp == 0)
+                        .accessibilityHidden(activeApp != 0)
+                }
+                if visited.contains(1) {
+                    ScannerRootView()
+                        .opacity(activeApp == 1 ? 1 : 0)
+                        .allowsHitTesting(activeApp == 1)
+                        .accessibilityHidden(activeApp != 1)
+                }
+                if visited.contains(2) {
+                    YuDiaoBiaoContentView()
+                        .opacity(activeApp == 2 ? 1 : 0)
+                        .allowsHitTesting(activeApp == 2)
+                        .accessibilityHidden(activeApp != 2)
+                }
+                if visited.contains(3) {
+                    HongXunContentView()
+                        .padding(.top, topInset)
+                        .opacity(activeApp == 3 ? 1 : 0)
+                        .allowsHitTesting(activeApp == 3)
+                        .accessibilityHidden(activeApp != 3)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(activeApp == nil ? 0 : 1)
+            .allowsHitTesting(activeApp != nil)
+            .zIndex(0)
+
             homeView
                 .opacity(activeApp == nil ? 1 : 0)
                 .allowsHitTesting(activeApp == nil)
                 .accessibilityHidden(activeApp != nil)
+                .zIndex(1)
 
             if activeApp != nil {
-                // 三个软件都全屏显示，不加白色标题栏；
-                // 只在左上角悬浮无背景「‹ 主页」文字按钮，不占内容高度。
-                ZStack(alignment: .topLeading) {
-                    ZStack {
-                        if visited.contains(0) {
-                            VWMSContentView()
-                                .padding(.top, topInset)
-                                .opacity(activeApp == 0 ? 1 : 0)
-                                .allowsHitTesting(activeApp == 0)
-                                .accessibilityHidden(activeApp != 0)
-                        }
-                        if visited.contains(1) {
-                            ScannerRootView()
-                                .opacity(activeApp == 1 ? 1 : 0)
-                                .allowsHitTesting(activeApp == 1)
-                                .accessibilityHidden(activeApp != 1)
-                        }
-                        if visited.contains(2) {
-                            YuDiaoBiaoContentView()
-                                .opacity(activeApp == 2 ? 1 : 0)
-                                .allowsHitTesting(activeApp == 2)
-                                .accessibilityHidden(activeApp != 2)
-                        }
-                        if visited.contains(3) {
-                            HongXunContentView()
-                                .padding(.top, topInset)
-                                .opacity(activeApp == 3 ? 1 : 0)
-                                .allowsHitTesting(activeApp == 3)
-                                .accessibilityHidden(activeApp != 3)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    homeButton
-                }
-                .background(Color.white)
-                .transition(.move(edge: .trailing))
+                homeButton
+                    .zIndex(2)
             }
         }
         .background(Color.white)
         // 主页/仓储/预调表强制浅色白底，不闪黑；扫码页保持原样。
         .preferredColorScheme(activeApp == 1 ? nil : .light)
-        .animation(.easeInOut(duration: 0.25), value: activeApp)
         .gesture(edgeBackGesture)
         .onAppear { applyWindowStyle() }
         .onChange(of: activeApp) { _, newValue in
