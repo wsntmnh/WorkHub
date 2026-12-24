@@ -137,7 +137,7 @@ struct WorkHubRootView: View {
 
     // MARK: - 悬浮主页按钮（返回主页）
 
-    /// 半透明小胶囊，悬浮在左上角状态栏区域，不占内容、不挡各软件自身按钮。
+    /// 半透明小胶囊，悬浮在左上角（状态栏下方一点），不占内容、不挡各软件自身按钮。
     private var homeButton: some View {
         Button {
             activeApp = nil
@@ -156,7 +156,7 @@ struct WorkHubRootView: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 12)
-        .padding(.top, 10)
+        .padding(.top, 24)
         .ignoresSafeArea(edges: .top)
         .accessibilityLabel("返回主页")
     }
