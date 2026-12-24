@@ -2560,27 +2560,38 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
             guard let readable = object as? AVMetadataMachineReadableCodeObject,
                   let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty else { continue }
-            // 同帧多码先取二维码，立即返回。
+            // 同帧多码先取二维码，立即返回（二维码 > 条形码 > OCR）。
             if readable.type == .qr {
-                barcodeWaitTask?.cancel()
-                barcodeWaitTask = nil
-                pendingBarcode = nil
-                deliver(value, method: "二维码")
+                handleCode(value, isQR: true)
                 return
             }
             if barcode == nil { barcode = value }
         }
-        // 只有条形码：暂存并等约 0.8 秒看二维码能否识别，
-        // 超时才接受条形码结果。
-        guard let barcode, pendingBarcode == nil, !delivered else { return }
-        pendingBarcode = barcode
-        barcodeWaitTask?.cancel()
-        barcodeWaitTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            if Task.isCancelled { return }
-            guard let self, let pending = self.pendingBarcode else { return }
-            self.pendingBarcode = nil
-            self.deliver(pending, method: "条码")
+        if let barcode { handleCode(barcode, isQR: false) }
+    }
+
+    /// 二维码立即接受；条形码暂存等约 0.8 秒看二维码能否识别，
+    /// 超时才接受条形码。硬件解码与 Vision 兜底共用此入口。
+    private func handleCode(_ value: String, isQR: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.delivered else { return }
+            if isQR {
+                self.barcodeWaitTask?.cancel()
+                self.barcodeWaitTask = nil
+                self.pendingBarcode = nil
+                self.deliver(value, method: "二维码")
+                return
+            }
+            guard self.pendingBarcode == nil else { return }
+            self.pendingBarcode = value
+            self.barcodeWaitTask?.cancel()
+            self.barcodeWaitTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                if Task.isCancelled { return }
+                guard let self, let pending = self.pendingBarcode else { return }
+                self.pendingBarcode = nil
+                self.deliver(pending, method: "条码")
+            }
         }
     }
 
@@ -2607,40 +2618,118 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         let now = Date()
-        // OCR 最后兜底：开扫后先给二维码/条形码约 0.8 秒优先窗口。
-        guard now.timeIntervalSince(scannerOpenedAt) >= 0.8,
-              now.timeIntervalSince(lastOCRAt) >= 0.5,
+        // 节流约 0.5 秒一帧；二维码/条形码硬件解码不等此节流、始终优先。
+        guard now.timeIntervalSince(lastOCRAt) >= 0.5,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastOCRAt = now
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["en-US"]
-        request.usesLanguageCorrection = false
-        // 后置摄像头竖屏画面：缓冲为横向，.right 转正后识别。
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
-                                            orientation: .right, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let observations = request.results else { return }
-        var candidates: [String] = []
-        for observation in observations {
-            for candidate in observation.topCandidates(3) {
-                candidates.append(contentsOf: Self.vinCandidates(in: candidate.string))
+
+        // Vision 条码兜底（对照车架号识别 2.12.1）：硬件解码漏掉的
+        // 反光/倾斜码再用 Vision 找一遍，仍按二维码 > 条形码处理。
+        let barcodeRequest = VNDetectBarcodesRequest()
+        let barcodeHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
+                                                   orientation: .right, options: [:])
+        if (try? barcodeHandler.perform([barcodeRequest])) != nil,
+           let results = barcodeRequest.results {
+            var barcode: String?
+            for obs in results {
+                guard let value = obs.payloadStringValue?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { continue }
+                if obs.symbology == .qr {
+                    handleCode(value, isQR: true)
+                    return
+                }
+                if barcode == nil { barcode = value }
             }
+            if let barcode { handleCode(barcode, isQR: false) }
         }
-        // 只保留校验位通过的候选；校验不过的直接丢弃、继续扫。
-        let validCandidates = candidates.filter(Self.vinCheckDigitValid)
-        guard let valid = validCandidates.first else {
+
+        // OCR 最后兜底：开扫后先给二维码/条形码约 0.8 秒优先窗口。
+        guard now.timeIntervalSince(scannerOpenedAt) >= 0.8 else { return }
+        guard let match = recognizeVIN(pixelBuffer: pixelBuffer),
+              match.score >= 15, Self.vinCheckDigitValid(match.vin) else {
             lastOCRCandidate = nil
             return
         }
-        // 连续两帧识别一致才接受：单帧即使校验通过也不填入，
-        // 填后 6 位前再核对一次校验位。
-        if valid == lastOCRCandidate, Self.vinCheckDigitValid(valid), valid.count == 17 {
+        // 连续两帧识别一致才接受：单帧即使校验通过也不填入
+        // （认错两位时校验位可能互相抵消，2026-12-17 实测误读）。
+        if match.vin == lastOCRCandidate {
             // 已有暂存条形码时不抢先，条形码优先于 OCR。
-            if pendingBarcode == nil { deliver(valid, method: "OCR") }
+            if pendingBarcode == nil { deliver(match.vin, method: "OCR") }
             return
         }
-        lastOCRCandidate = valid
+        lastOCRCandidate = match.vin
+    }
+
+    /// 对照车架号识别 2.12.1 的 OCR 逻辑：fast 三方向先试，高分
+    /// （score ≥ 16，校验位正确）必须 accurate 同方向复核，复核读到
+    /// 不同号以复核为准；否则 accurate 三方向补齐、accurate 优先。
+    /// 候选打分/单字符纠错（5↔S、8↔B、2↔Z、6↔G、O/I/Q 映射）
+    /// 直接用扫码模块的 VINOCR.bestMatch。
+    private func recognizeVIN(pixelBuffer: CVPixelBuffer) -> (vin: String, score: Int)? {
+        // 后置摄像头缓冲为横向：.right 为竖屏正向，.up/.down 为侧向钢印。
+        let orientations: [CGImagePropertyOrientation] = [.right, .up, .down]
+        var bestFast: (vin: String, score: Int)?
+        var bestAccurate: (vin: String, score: Int)?
+        func considerFast(_ m: (vin: String, score: Int)) {
+            if bestFast == nil || m.score > bestFast!.score { bestFast = m }
+        }
+        func considerAccurate(_ m: (vin: String, score: Int)) {
+            if bestAccurate == nil || m.score > bestAccurate!.score { bestAccurate = m }
+        }
+        for orientation in orientations {
+            guard let fast = runVINOCR(pixelBuffer: pixelBuffer, orientation: orientation, level: .fast) else { continue }
+            if fast.score >= 16 {
+                if let verify = runVINOCR(pixelBuffer: pixelBuffer, orientation: orientation, level: .accurate) {
+                    if verify.vin == fast.vin { return fast }
+                    considerAccurate(verify)
+                    if verify.score >= 16 { return verify }
+                    continue
+                }
+                return fast
+            }
+            considerFast(fast)
+        }
+        for orientation in orientations {
+            if let accurate = runVINOCR(pixelBuffer: pixelBuffer, orientation: orientation, level: .accurate) {
+                considerAccurate(accurate)
+            }
+        }
+        if let bestAccurate {
+            if let bestFast, bestFast.vin == bestAccurate.vin {
+                return bestFast.score >= bestAccurate.score ? bestFast : bestAccurate
+            }
+            return bestAccurate
+        }
+        return bestFast
+    }
+
+    private func runVINOCR(pixelBuffer: CVPixelBuffer,
+                           orientation: CGImagePropertyOrientation,
+                           level: VNRequestTextRecognitionLevel) -> (vin: String, score: Int)? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = level
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
+                                            orientation: orientation, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let observations = request.results else { return nil }
+        var best: (vin: String, score: Int)?
+        var joined = ""
+        for observation in observations {
+            for candidate in observation.topCandidates(3) {
+                if let match = VINOCR.bestMatch(in: candidate.string),
+                   best == nil || match.score > best!.score {
+                    best = (match.vin, match.score)
+                }
+            }
+            if let line = observation.topCandidates(1).first?.string { joined += line }
+        }
+        // 反光把 VIN 切成两段时单行读不全，拼接后再找一次。
+        if let match = VINOCR.bestMatch(in: joined), best == nil || match.score > best!.score {
+            best = (match.vin, match.score)
+        }
+        return best
     }
 
     /// 从 OCR 文本里提取 17 位 VIN 候选（[A-HJ-NPR-Z0-9]{17}，
