@@ -86,6 +86,13 @@ final class HubModel: ObservableObject {
 
 struct WorkHubRootView: View {
     @StateObject private var model = HubModel()
+    /// 主页四卡片排序（app id 顺序，逗号分隔），长按拖动调整后记住。
+    @AppStorage("workhub.home.order") private var homeOrder = "0,1,2,3"
+    /// 排序锁定：锁定后不能拖动防误触，状态记住。
+    @AppStorage("workhub.home.locked") private var homeLocked = false
+    @State private var draggingId: Int?
+    @State private var dragTranslation: CGFloat = 0
+    @State private var suppressTapUntil = Date.distantPast
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
@@ -224,6 +231,56 @@ struct WorkHubRootView: View {
         }
     }
 
+    // MARK: - 主页排序
+
+    private var orderedApps: [HubApp] {
+        let ids = homeOrder.split(separator: ",").compactMap { Int($0) }
+        let valid = ids.filter { id in apps.contains { $0.id == id } }
+        let missing = apps.map(\.id).filter { !valid.contains($0) }
+        return (valid + missing).compactMap { id in apps.first { $0.id == id } }
+    }
+
+    /// 长按拖动排序：长按 0.35 秒后上下拖，越过相邻卡片即交换，
+    /// 顺序实时写入 AppStorage 记住；锁定状态不挂此手势。
+    private func reorderGesture(for app: HubApp) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                guard !homeLocked else { return }
+                switch value {
+                case .first(true):
+                    draggingId = app.id
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                case .second(true, let drag):
+                    guard let drag else { return }
+                    draggingId = app.id
+                    dragTranslation = drag.translation.height
+                    // 卡片高约 86 + 间距 16，拖过一格交换一次
+                    let step: CGFloat = 102
+                    var ids = orderedApps.map(\.id)
+                    guard let from = ids.firstIndex(of: app.id) else { return }
+                    let shift = Int((dragTranslation / step).rounded())
+                    let to = min(max(from + shift, 0), ids.count - 1)
+                    if to != from {
+                        ids.remove(at: from)
+                        ids.insert(app.id, at: to)
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            homeOrder = ids.map(String.init).joined(separator: ",")
+                        }
+                        dragTranslation -= CGFloat(to - from) * step
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                draggingId = nil
+                dragTranslation = 0
+                // 拖完松手不误触进入软件
+                suppressTapUntil = Date().addingTimeInterval(0.4)
+            }
+    }
+
     // MARK: - 主页
 
     private var homeView: some View {
@@ -238,10 +295,29 @@ struct WorkHubRootView: View {
             }
             .padding(.bottom, 32)
 
+            HStack {
+                Spacer()
+                Button {
+                    homeLocked.toggle()
+                } label: {
+                    Label(homeLocked ? "已锁定" : "锁定排序",
+                          systemImage: homeLocked ? "lock.fill" : "lock.open")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(homeLocked ? Color.orange : Color.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.95, green: 0.96, blue: 0.97),
+                                    in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+
             VStack(spacing: 16) {
-                ForEach(apps) { app in
+                ForEach(orderedApps) { app in
                     Button {
-                        model.open(app.id)
+                        if Date() >= suppressTapUntil { model.open(app.id) }
                     } label: {
                         HStack(spacing: 16) {
                             Image(systemName: app.icon)
@@ -266,6 +342,12 @@ struct WorkHubRootView: View {
                         .background(Color(red: 0.95, green: 0.96, blue: 0.97), in: RoundedRectangle(cornerRadius: 20))
                     }
                     .buttonStyle(.plain)
+                    .offset(y: draggingId == app.id ? dragTranslation : 0)
+                    .scaleEffect(draggingId == app.id ? 1.03 : 1)
+                    .shadow(color: .black.opacity(draggingId == app.id ? 0.18 : 0),
+                            radius: 10, y: 4)
+                    .zIndex(draggingId == app.id ? 1 : 0)
+                    .gesture(reorderGesture(for: app))
                 }
             }
             .padding(.horizontal, 20)
