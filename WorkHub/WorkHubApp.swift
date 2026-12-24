@@ -39,8 +39,9 @@ struct WorkHubRootView: View {
                 .accessibilityHidden(activeApp != nil)
 
             if activeApp != nil {
-                VStack(spacing: 0) {
-                    topBar
+                // 三个软件都全屏显示，不加白色标题栏；
+                // 只在左上角悬浮半透明「‹ 主页」小按钮，不占内容高度。
+                ZStack(alignment: .topLeading) {
                     ZStack {
                         if visited.contains(0) {
                             VWMSContentView()
@@ -62,6 +63,8 @@ struct WorkHubRootView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    homeButton
                 }
                 .background(Color(.systemBackground))
                 .transition(.move(edge: .trailing))
@@ -132,37 +135,30 @@ struct WorkHubRootView: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: - 软件内顶栏（返回主页）
+    // MARK: - 悬浮主页按钮（返回主页）
 
-    private var topBar: some View {
-        HStack(spacing: 0) {
-            Button {
-                activeApp = nil
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("主页")
-                        .font(.system(size: 16))
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .contentShape(Rectangle())
+    /// 半透明小胶囊，悬浮在左上角状态栏区域，不占内容、不挡各软件自身按钮。
+    private var homeButton: some View {
+        Button {
+            activeApp = nil
+        } label: {
+            HStack(spacing: 2) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("主页")
+                    .font(.system(size: 13, weight: .semibold))
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
-
-            Spacer()
-            if let activeApp, let app = apps.first(where: { $0.id == activeApp }) {
-                Text(app.title)
-                    .font(.system(size: 16, weight: .semibold))
-            }
-            Spacer()
-            // 右侧占位与左侧等宽，标题居中
-            Color.clear.frame(width: 72, height: 44)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(Color.black.opacity(0.4), in: Capsule())
+            .contentShape(Capsule())
         }
-        .background(.bar)
-        .overlay(alignment: .bottom) { Divider() }
+        .buttonStyle(.plain)
+        .padding(.leading, 12)
+        .padding(.top, 10)
+        .ignoresSafeArea(edges: .top)
+        .accessibilityLabel("返回主页")
     }
 
     /// 左边缘右滑返回主页
