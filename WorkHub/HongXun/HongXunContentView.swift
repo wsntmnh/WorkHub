@@ -2903,9 +2903,8 @@ struct HongXunContentView: View {
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
-                    Toggle("扫描后自动进驳运", isOn: $model.offlineScanToTransferEnabled)
                 } footer: {
-                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填全部车架号并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运并填入后 6 位、自动点确认。")
+                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填全部车架号并自动点确认；扫码取消后下一次点框可手动输入。")
                 }
                 if model.savedUsername != nil {
                     Section {
@@ -2999,19 +2998,9 @@ struct HongXunContentView: View {
     }
 
     private var scanButton: some View {
-        Button {
-            startScan()
-        } label: {
-            Label("扫码", systemImage: "barcode.viewfinder")
-                .font(.headline)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 22)
-                .frame(height: 54)
-                .background(Color.blue, in: Capsule())
-                .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-        }
-        .padding(.trailing, 18)
-        .padding(.bottom, 26)
+        DraggableScanButton(storageKey: "hongxun") { startScan() }
+            .padding(.trailing, 18)
+            .padding(.bottom, 26)
     }
 
     private func startScan() {
