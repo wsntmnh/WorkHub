@@ -25,6 +25,9 @@ struct WorkHubRootView: View {
     /// nil = 主页；0 上汽仓储 / 1 车架号扫码 / 2 荣威预调表 / 3 鸿讯物流
     @State private var activeApp: Int? = nil
     @State private var visited: Set<Int> = []
+    /// 状态栏安全区高度（扫码页 ignoresSafeArea 会让容器安全区失效，
+    /// 故从窗口读取真实值，仓储/鸿讯工具栏据此避开状态栏）。
+    @State private var topInset: CGFloat = 54
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
@@ -47,6 +50,7 @@ struct WorkHubRootView: View {
                     ZStack {
                         if visited.contains(0) {
                             VWMSContentView()
+                                .padding(.top, topInset)
                                 .opacity(activeApp == 0 ? 1 : 0)
                                 .allowsHitTesting(activeApp == 0)
                                 .accessibilityHidden(activeApp != 0)
@@ -65,6 +69,7 @@ struct WorkHubRootView: View {
                         }
                         if visited.contains(3) {
                             HongXunContentView()
+                                .padding(.top, topInset)
                                 .opacity(activeApp == 3 ? 1 : 0)
                                 .allowsHitTesting(activeApp == 3)
                                 .accessibilityHidden(activeApp != 3)
@@ -103,6 +108,9 @@ struct WorkHubRootView: View {
             for window in windowScene.windows {
                 window.overrideUserInterfaceStyle = style
                 if activeApp != 1 { window.backgroundColor = .white }
+                if window.safeAreaInsets.top > 0 {
+                    topInset = window.safeAreaInsets.top
+                }
             }
         }
     }
@@ -186,7 +194,9 @@ struct WorkHubRootView: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 4)
-        .padding(.top, 2)
+        // 扫码页全屏，按钮留在状态栏区；其余在状态栏下方工具栏行，
+        // 不与时间重叠且可点。
+        .padding(.top, activeApp == 1 ? 2 : topInset + 2)
         .accessibilityLabel("返回主页")
     }
 
