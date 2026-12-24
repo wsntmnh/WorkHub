@@ -31,6 +31,9 @@ struct WorkHubRootView: View {
     @State private var bottomInset: CGFloat = 34
     /// 窗口级左边缘右滑手势目标（见 EdgePanTarget）。
     @State private var edgePanTarget = EdgePanTarget()
+    /// 右滑回主页跟手位移（0 = 未滑动）；页面跟手右移、主页在底下露出。
+    @State private var dragOffset: CGFloat = 0
+    @State private var screenWidth: CGFloat = 390
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
@@ -45,11 +48,25 @@ struct WorkHubRootView: View {
         // 扫码页全屏（其顶部栏自己按 topInset 定位）。避免各模块
         // 再叠加系统安全区造成顶部大片空白。
         GeometryReader { geo in
+            // 内容顶部留白调小：工具栏紧贴状态栏下方，不再留大片空白。
+            // 工具栏中间是空的，略微上移不会压灵动岛/时间。
+            let contentTop = max(topInset - 20, 38)
             ZStack(alignment: .topLeading) {
+                // 主页在底下：右滑时随页面右移逐渐露出
+                homeView
+                    .padding(.top, contentTop)
+                    .padding(.bottom, bottomInset)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .opacity(activeApp == nil || dragOffset > 0 ? 1 : 0)
+                    .allowsHitTesting(activeApp == nil)
+                    .accessibilityHidden(activeApp != nil)
+                    .zIndex(0)
+
+                // 当前软件在上层，跟手右移
                 ZStack {
                     if visited.contains(0) {
                         VWMSContentView(onHome: { activeApp = nil })
-                            .padding(.top, topInset)
+                            .padding(.top, contentTop)
                             .padding(.bottom, bottomInset)
                             .opacity(activeApp == 0 ? 1 : 0)
                             .allowsHitTesting(activeApp == 0)
@@ -63,7 +80,7 @@ struct WorkHubRootView: View {
                     }
                     if visited.contains(2) {
                         YuDiaoBiaoContentView(onHome: { activeApp = nil })
-                            .padding(.top, topInset)
+                            .padding(.top, contentTop)
                             .padding(.bottom, bottomInset)
                             .opacity(activeApp == 2 ? 1 : 0)
                             .allowsHitTesting(activeApp == 2)
@@ -71,7 +88,7 @@ struct WorkHubRootView: View {
                     }
                     if visited.contains(3) {
                         HongXunContentView(onHome: { activeApp = nil })
-                            .padding(.top, topInset)
+                            .padding(.top, contentTop)
                             .padding(.bottom, bottomInset)
                             .opacity(activeApp == 3 ? 1 : 0)
                             .allowsHitTesting(activeApp == 3)
@@ -79,25 +96,20 @@ struct WorkHubRootView: View {
                     }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
+                .background(Color.white)
+                .offset(x: dragOffset)
+                .shadow(color: .black.opacity(dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
                 .opacity(activeApp == nil ? 0 : 1)
                 .allowsHitTesting(activeApp != nil)
-                .zIndex(0)
-
-                homeView
-                    .padding(.top, topInset)
-                    .padding(.bottom, bottomInset)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .opacity(activeApp == nil ? 1 : 0)
-                    .allowsHitTesting(activeApp == nil)
-                    .accessibilityHidden(activeApp != nil)
-                    .zIndex(1)
+                .zIndex(1)
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .onAppear { screenWidth = geo.size.width }
+            .onChange(of: geo.size.width) { _, w in screenWidth = w }
         }
         .ignoresSafeArea()
         .background(Color.white)
         .preferredColorScheme(activeApp == 1 ? nil : .light)
-        .gesture(edgeBackGesture)
         .onAppear { applyWindowStyle(); installEdgePan() }
         .onChange(of: activeApp) { _, newValue in
             applyWindowStyle()
@@ -110,11 +122,30 @@ struct WorkHubRootView: View {
         }
     }
 
-    /// 左边缘右滑回主页：装在窗口上的 UIScreenEdgePanGestureRecognizer，
-    /// 不被 WKWebView 滚动/扫码层手势吞掉；与主页按钮并存。
+    /// 左边缘右滑回主页（唯一返回方式，无主页按钮）：装在窗口上的
+    /// UIScreenEdgePanGestureRecognizer，不被 WKWebView 滚动/扫码层吞掉。
     /// SwiftUI DragGesture 在网页/相机层上抢不到手势，故用 UIKit 边缘手势。
     private func installEdgePan() {
-        edgePanTarget.binding = $activeApp
+        edgePanTarget.isActive = { activeApp != nil }
+        edgePanTarget.onDrag = { dx in
+            dragOffset = min(max(dx, 0), screenWidth)
+        }
+        edgePanTarget.onEnd = { dx, velocity in
+            // 滑过 1/3 屏或快速甩动：滑出完成回主页；否则回弹
+            if dx > screenWidth * 0.33 || (dx > 60 && velocity > 500) {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    dragOffset = screenWidth
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.23) {
+                    activeApp = nil
+                    dragOffset = 0
+                }
+            } else {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                    dragOffset = 0
+                }
+            }
+        }
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
@@ -204,42 +235,25 @@ struct WorkHubRootView: View {
         .preferredColorScheme(.light)
     }
 
-    /// 左边缘右滑返回主页
-    private var edgeBackGesture: some Gesture {
-        DragGesture(minimumDistance: 24)
-            .onEnded { value in
-                guard activeApp != nil else { return }
-                if value.startLocation.x < 28,
-                   value.translation.width > 70,
-                   abs(value.translation.height) < 60 {
-                    activeApp = nil
-                }
-            }
-    }
 }
 
-/// 左边缘右滑手势处理：右滑超过 60pt 即回主页（一次手势只触发一次）。
-/// 与其它手势同时识别，网页滚动/扫码手势不会把它吞掉。
+/// 左边缘右滑手势处理：跟手右移露出主页，松手按距离/速度完成或回弹，
+/// 像系统返回手势。与其它手势同时识别，网页滚动/扫码手势不会把它吞掉。
 final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
-    var binding: Binding<Int?>?
-    private var fired = false
+    var isActive: () -> Bool = { false }
+    var onDrag: (CGFloat) -> Void = { _ in }
+    var onEnd: (CGFloat, CGFloat) -> Void = { _, _ in }
 
     @objc func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
+        guard isActive() else { return }
+        let dx = pan.translation(in: pan.view).x
         switch pan.state {
-        case .began:
-            fired = false
-        case .changed:
-            guard !fired, binding?.wrappedValue != nil else { return }
-            if pan.translation(in: pan.view).x > 60 {
-                fired = true
-                binding?.wrappedValue = nil
-            }
-        case .ended, .cancelled, .failed:
-            if !fired, binding?.wrappedValue != nil,
-               pan.translation(in: pan.view).x > 45 {
-                binding?.wrappedValue = nil
-            }
-            fired = false
+        case .began, .changed:
+            onDrag(dx)
+        case .ended:
+            onEnd(dx, pan.velocity(in: pan.view).x)
+        case .cancelled, .failed:
+            onEnd(0, 0)
         default:
             break
         }
