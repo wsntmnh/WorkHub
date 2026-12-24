@@ -1539,7 +1539,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
       document.addEventListener('click', function(e){
         var el = e.target;
         for (var depth = 0; el && depth < 6; depth++, el = el.parentElement) {
-          var text = ((el.innerText || el.value || '') + '').replace(/\s+/g, '');
+          var text = ((el.innerText || el.value || '') + '').replace(/\\s+/g, '');
           if ((el.type || '').toLowerCase() === 'submit'
               || text === '登录' || text === '登陆' || text === '立即登录') { send(); return; }
         }
