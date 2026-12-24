@@ -249,6 +249,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         webView.overrideUserInterfaceStyle = .light
         webView.backgroundColor = .white
         webView.scrollView.backgroundColor = .white
+        // 鸿讯网页字体偏大，整体缩小到 85% 显示（字体图标一起小一号）。
+        webView.pageZoom = 0.85
         super.init()
         // 旧版记住的路由可能带过期 token 参数，启动时统一清洗，
         // 避免快捷跳转带过期参数被踢回登录页。
@@ -2082,6 +2084,7 @@ extension HongXunWebViewModel: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.pageZoom = 0.85
         syncState()
         pushVinTapScanSetting()
         scheduleAutoFillRetries()
@@ -2271,11 +2274,15 @@ struct HongXunWebViewContainer: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         webView.overrideUserInterfaceStyle = .light
         webView.backgroundColor = .white
+        webView.pageZoom = 0.85
         return webView
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {
         if uiView.overrideUserInterfaceStyle != .light {
             uiView.overrideUserInterfaceStyle = .light
+        }
+        if uiView.pageZoom != 0.85 {
+            uiView.pageZoom = 0.85
         }
     }
 }
