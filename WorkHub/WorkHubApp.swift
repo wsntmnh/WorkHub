@@ -40,6 +40,8 @@ final class HubModel: ObservableObject {
     @Published var visited: Set<Int> = []
     /// 右滑回主页跟手位移（0 = 未滑动）
     @Published var dragOffset: CGFloat = 0
+    /// 屏幕宽度（手势回调时更新），算右滑进度用
+    @Published var screenWidth: CGFloat = 390
     /// 状态栏/Home 指示条安全区（扫码页 ignoresSafeArea 会让容器
     /// 安全区失效，故从窗口读取真实值）。
     @Published var topInset: CGFloat = 54
@@ -152,9 +154,15 @@ struct WorkHubRootView: View {
             // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
             // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
             .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
+            // 右滑过渡（Ws 选「缩小淡出」）：软件页跟手右移的同时
+            // 缩小并淡出，主页在底下露出；滑不够回弹恢复原样。
+            .scaleEffect(1 - 0.15 * min(max(model.dragOffset / max(model.screenWidth, 1), 0), 1))
+            .opacity(1 - 0.4 * min(max(model.dragOffset / max(model.screenWidth, 1), 0), 1))
             .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
             .allowsHitTesting(model.activeApp != nil)
-            .disabled(model.activeApp == nil)
+            // 常驻保证：四个模块首次进入后视图与 @StateObject 模型
+            // 一直留在层级里（只改透明度/位移），主程序不退出时
+            // 右滑回主页再进入保持原操作界面，不刷新不重置。
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
@@ -280,6 +288,7 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     @objc func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
         guard let model, model.activeApp != nil else { return }
         let width = pan.view?.bounds.width ?? 390
+        if abs(model.screenWidth - width) > 0.5 { model.screenWidth = width }
         let dx = pan.translation(in: pan.view).x
         switch pan.state {
         case .began:
