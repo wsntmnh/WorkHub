@@ -1,0 +1,2988 @@
+import SwiftUI
+import WebKit
+import AVFoundation
+import Vision
+import UIKit
+import Security
+
+
+// MARK: - 账号密码本机存储（Keychain）
+
+struct SavedCredential: Codable {
+    var username: String
+    var password: String
+}
+
+enum CredentialStore {
+    private static let service = "com.shidongliang.vwms.credentials"
+    private static let account = "vwms-login"
+
+    static func load() -> SavedCredential? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return try? JSONDecoder().decode(SavedCredential.self, from: data)
+    }
+
+    @discardableResult
+    static func save(_ credential: SavedCredential) -> Bool {
+        guard let data = try? JSONEncoder().encode(credential) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess { return true }
+        if status == errSecItemNotFound {
+            var add = query
+            attributes.forEach { add[$0.key] = $0.value }
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// WKScriptMessageHandler 强引用代理，避免 webView 配置与 model 循环引用。
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+// MARK: - 网页模型
+
+final class VWMSWebViewModel: NSObject, ObservableObject {
+    static let homeURL = URL(string: "https://vwms-pv.saicmotor.com/mobile/")!
+
+    @Published var isLoading = false
+    @Published var canGoBack = false
+    @Published var loadError: String?
+    @Published var toast: String?
+    @Published var pendingExternalURL: URL?
+    @Published var savedUsername: String?
+    /// 扫码记录（只存本机 UserDefaults，不上传）：完整车架号、
+    /// 后 6 位、时间、当时页面/功能、识别方式。最多保留 1000 条。
+    struct ScanRecord: Codable, Identifiable {
+        var id: UUID
+        var vin: String
+        var last6: String
+        var date: Date
+        var page: String
+        var method: String
+    }
+    @Published var scanRecords: [ScanRecord] = {
+        guard let data = UserDefaults.standard.data(forKey: "vwms.scan.records"),
+              let records = try? JSONDecoder().decode([ScanRecord].self, from: data)
+        else { return [] }
+        return records
+    }()
+    func saveScanRecords() {
+        if scanRecords.count > 1000 { scanRecords = Array(scanRecords.prefix(1000)) }
+        if let data = try? JSONEncoder().encode(scanRecords) {
+            UserDefaults.standard.set(data, forKey: "vwms.scan.records")
+        }
+    }
+    func clearScanRecords() {
+        scanRecords = []
+        UserDefaults.standard.removeObject(forKey: "vwms.scan.records")
+        showToast("扫码记录已清空")
+    }
+    var scanRecordsExportText: String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return scanRecords.map {
+            "\(fmt.string(from: $0.date))\t\($0.vin)\t后6位:\($0.last6)\t\($0.page)\t\($0.method)"
+        }.joined(separator: "\n")
+    }
+    @Published var autoFillEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoFillEnabled, forKey: "vwms.autofill.enabled") }
+    }
+    @Published var autoLoginEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoLoginEnabled, forKey: "vwms.autologin.enabled") }
+    }
+    /// 点 VIN 输入框自动打开原生扫码（拦截键盘）；账号页可关。
+    @Published var vinTapScanEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(vinTapScanEnabled, forKey: "vwms.vintapscan.enabled")
+            pushVinTapScanSetting()
+        }
+    }
+    /// 下线扫描出现新的扫描成功信息后，自动进入下线驳运；账号页可关。
+    @Published var offlineScanToTransferEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(offlineScanToTransferEnabled,
+                                      forKey: "vwms.offlineScanToTransfer.enabled")
+            if !offlineScanToTransferEnabled {
+                offlineScanToken += 1
+                offlineTransferWatchTask?.cancel()
+                offlineTransferWatchTask = nil
+            }
+        }
+    }
+    /// VIN 框点击请求打开扫码的回调（VWMSContentView 设置）。
+    var onRequestScan: (() -> Void)?
+    /// 本次扫码是否由点 VIN 框触发（取消后下一次点框放行手输）。
+    private var vinTapScanActive = false
+    private var lastVinTapScanAt: Date?
+    /// 下线扫描成功监听：每次扫码一个 token，新扫码/关开关使旧监听失效，
+    /// 保证每次扫码最多自动进一次下线驳运。
+    private var offlineScanToken = 0
+    private var offlineFillSucceededToken: Int?
+    private var offlineTransferWatchTask: Task<Void, Never>?
+    /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
+    /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
+    @Published var rememberedRoutes: [String: String] =
+        UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
+    /// 首页（主界面）路由记忆：模块卡片页 URL，驳运完成后回这里，
+    /// 不退到登录页。保存时去掉 token 类参数（过期参数会触发登出）。
+    @Published var rememberedHomeRoute: String? =
+        UserDefaults.standard.string(forKey: "vwms.home.route")
+    /// 去掉 URL query / hash-query 中的 token 类参数，只留路由本身。
+    static func sanitizedRoute(_ url: String) -> String? {
+        guard var comps = URLComponents(string: url),
+              let host = comps.host?.lowercased(),
+              host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") else { return nil }
+        let bad = ["token", "auth", "session", "ticket", "sign", "secret",
+                   "password", "passwd", "credential", "accesskey", "apikey"]
+        func keep(_ item: URLQueryItem) -> Bool {
+            let name = item.name.lowercased()
+            return !bad.contains { name.contains($0) } && name != "code" && name != "key"
+        }
+        if let items = comps.queryItems {
+            let kept = items.filter(keep)
+            comps.queryItems = kept.isEmpty ? nil : kept
+        }
+        if let frag = comps.fragment, let q = frag.firstIndex(of: "?") {
+            let path = String(frag[..<q])
+            let query = String(frag[frag.index(after: q)...])
+            let kept = query.split(separator: "&").filter { pair in
+                let name = pair.split(separator: "=").first.map(String.init)?.lowercased() ?? ""
+                return !bad.contains { name.contains($0) } && name != "code" && name != "key"
+            }
+            comps.fragment = kept.isEmpty ? path : path + "?" + kept.joined(separator: "&")
+        }
+        return comps.string
+    }
+    static let quickRouteTargets: Set<String> = [
+        "入库扫描", "入库检查", "下线扫描",
+        "下线驳运", "入库驳运", "无计划移位（驳运）"
+    ]
+    /// 子项别名：页面写法可能与快捷名不一致时兼容匹配（规范名 → 页面可能写法）。
+    static let quickChildAliases: [String: [String]] = [
+        "无计划移位（驳运）": ["无计划移位（驳运）", "无计划移位(驳运)", "无计划移位"]
+    ]
+    /// 手动登录时捕获、等确认登录成功后再存 Keychain 的账号密码。
+    /// 不弹保存确认（弹窗容易在页面跳转时被错过，导致每次重开都要手输）；
+    /// 也不在点登录瞬间就存，避免把输错的密码存下来覆盖正确的。
+    private var pendingCapturedCredential: SavedCredential?
+    private var credentialSaveWatchTask: Task<Void, Never>?
+    /// 自动登录防循环：上次自动点击登录的时间、在途标记与本次启动点击次数。
+    /// 检测可以多次重试（SPA 渲染延迟），但真正点击登录最多 3 次，
+    /// 避免保存的密码已失效时反复提交触发账号锁定。
+    private var lastAutoLoginAttemptAt: Date?
+    private var autoLoginAttemptInFlight = false
+    private var autoLoginClickCount = 0
+    private var autoFillRetryTask: Task<Void, Never>?
+    private var lastCaptchaToastAt: Date?
+
+    let webView: WKWebView
+    private var toastTask: Task<Void, Never>?
+
+    override init() {
+        UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true,
+                                                  "vwms.autologin.enabled": true,
+                                                  "vwms.vintapscan.enabled": true,
+                                                  "vwms.offlineScanToTransfer.enabled": true])
+        autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
+        autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
+        vinTapScanEnabled = UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")
+        offlineScanToTransferEnabled =
+            UserDefaults.standard.bool(forKey: "vwms.offlineScanToTransfer.enabled")
+        savedUsername = CredentialStore.load()?.username
+        let config = WKWebViewConfiguration()
+        // 持久化数据存储（切勿改 nonPersistent）：Cookie / localStorage
+        // 跨 App 退出保留，站点 session 还在时打开直接进首页；
+        // App 退后台/终止前不清理任何网站数据。
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.credentialScript,
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: false))
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.routeScript,
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: true))
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.vinTapScript(
+                            enabled: UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")),
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: false))
+        webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        // 旧版记住的路由可能带过期 token 参数，启动时统一清洗，
+        // 避免快捷跳转带过期参数被踢回登录页。
+        var cleaned: [String: String] = [:]
+        for (child, url) in rememberedRoutes {
+            if let clean = Self.sanitizedRoute(url) { cleaned[child] = clean }
+        }
+        if cleaned != rememberedRoutes {
+            rememberedRoutes = cleaned
+            UserDefaults.standard.set(cleaned, forKey: "vwms.quick.routes")
+        }
+        if let home = rememberedHomeRoute {
+            let cleanHome = Self.sanitizedRoute(home)
+            if cleanHome != home {
+                rememberedHomeRoute = cleanHome
+                UserDefaults.standard.set(cleanHome, forKey: "vwms.home.route")
+            }
+        }
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "vwmsCred")
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        loadHome()
+        // 从后台回来时 session 可能已过期落回登录页，重新检测自动登录。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func appDidBecomeActive() {
+        scheduleAutoFillRetries()
+        checkPendingCredentialSave()
+    }
+
+    func loadHome() {
+        loadError = nil
+        webView.load(URLRequest(url: Self.homeURL))
+    }
+
+    func reload() {
+        loadError = nil
+        if webView.url == nil {
+            loadHome()
+        } else {
+            webView.reload()
+        }
+    }
+
+    func goBack() {
+        if webView.canGoBack { webView.goBack() }
+    }
+
+    func showToast(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if !Task.isCancelled {
+                await MainActor.run { self?.toast = nil }
+            }
+        }
+    }
+
+    /// 打开扫码前，先给当前聚焦的输入框打标记，扫完优先填回它。
+    func markFocusedInput() {
+        let js = """
+        (function(){
+          document.querySelectorAll('[data-vwms-target]').forEach(function(e){e.removeAttribute('data-vwms-target');});
+          var a = document.activeElement;
+          if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) {
+            a.setAttribute('data-vwms-target', '1');
+            return 'marked';
+          }
+          return 'none';
+        })()
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    /// 保存一条扫码记录到本机：先取当前页面标题（功能名），
+    /// 取不到记「未知页面」。与填入并行，不拖慢填入。
+    private func recordScan(vin: String, last6: String, method: String) {
+        let js = """
+        (function(){
+          var known = ['入库扫描','入库检查','下线扫描','下线驳运','入库驳运',
+                       '无计划移位（驳运）','无计划移位(驳运)','出库扫描','库存查询'];
+          function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          var dt = norm(document.title || '');
+          if (known.indexOf(dt) >= 0) return dt;
+          var topLimit = (window.innerHeight || 0) * 0.18;
+          var els = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+          for (var i = 0; i < els.length; i++) {
+            var t = norm(els[i].innerText || els[i].textContent || '');
+            if (known.indexOf(t) < 0) continue;
+            var r = els[i].getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return t;
+          }
+          var text = (document.body && document.body.innerText) || '';
+          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          var n = 0;
+          for (var j = 0; j < names.length; j++) if (text.indexOf(names[j]) >= 0) n++;
+          if (n >= 3) return '主界面';
+          return '';
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let page = (result as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "未知页面"
+                self.scanRecords.insert(
+                    ScanRecord(id: UUID(), vin: vin, last6: last6,
+                               date: Date(), page: page, method: method), at: 0)
+                self.saveScanRecords()
+            }
+        }
+    }
+
+    /// 把扫码结果填入网页输入框：优先 placeholder 含 VIN 的输入框
+    /// （操作页形态：VIN 标签 +「请输入VIN」输入框 + 扫码图标），
+    /// 其次扫码前聚焦的、当前聚焦的，再找第一个可见文本输入框。
+    /// 填入后触发 input/change、Enter 按键、blur，促使页面自动查询加载；
+    /// 之后轮询约 3 秒，页面出现文字恰为「确认」的按钮时自动点一次
+    /// （Ws 要求扫完自动点确认）；只点「确认」，不点提交/保存/入库等。
+    /// 系统里只要车架号后 6 位：扫码结果取最后 6 位填入，
+    /// 剪贴板和提示也都是这后 6 位；结果不足 6 位则原样填入。
+    func fillScannedValue(_ rawValue: String, method: String = "条码") {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = trimmed.count > 6 ? String(trimmed.suffix(6)) : trimmed
+        recordScan(vin: trimmed, last6: value, method: method)
+        UIPasteboard.general.string = value
+        offlineScanToken += 1
+        let scanToken = offlineScanToken
+        offlineFillSucceededToken = nil
+        offlineTransferWatchTask?.cancel()
+        offlineTransferWatchTask = nil
+        guard offlineScanToTransferEnabled else {
+            performFillScannedValue(value, scanToken: scanToken, offlineBaseline: nil)
+            return
+        }
+        // 填入前先记下扫描页已有的成功信息签名。之后只有签名变化
+        // （本次扫码新出现的成功信息）才自动进对应驳运，进页面时看到的
+        // 旧成功记录不会误跳。下线扫描→下线驳运、入库扫描→入库驳运。
+        let flows: [(scan: String, parent: String, transfer: String)] = [
+            ("下线扫描", "下线管理", "下线驳运"),
+            ("入库扫描", "入库管理", "入库驳运")
+        ]
+        func tryFlow(_ index: Int) {
+            guard index < flows.count else {
+                performFillScannedValue(value, scanToken: scanToken,
+                                        offlineBaseline: nil)
+                return
+            }
+            let flow = flows[index]
+            fetchOfflineScanSnapshot(value: value, targetTitle: flow.scan) { [weak self] snapshot in
+                guard let self, self.offlineScanToken == scanToken else { return }
+                if snapshot?["title"] == flow.scan, snapshot?["hasVin"] == "1" {
+                    let baseline = snapshot?["signature"] ?? ""
+                    self.startOfflineTransferWatch(value: value,
+                                                   scanToken: scanToken,
+                                                   baseline: baseline,
+                                                   scanTitle: flow.scan,
+                                                   parent: flow.parent,
+                                                   transferTitle: flow.transfer)
+                    self.performFillScannedValue(value, scanToken: scanToken,
+                                                 offlineBaseline: baseline)
+                } else {
+                    tryFlow(index + 1)
+                }
+            }
+        }
+        tryFlow(0)
+    }
+
+    /// 下线扫描页快照：标题判定、是否有 VIN 输入框、成功信息签名，
+    /// 以及成功信息里是否含本次扫码后 6 位。
+    private func fetchOfflineScanSnapshot(
+        value: String,
+        targetTitle: String = "下线扫描",
+        completion: @escaping ([String: String]?) -> Void
+    ) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value, targetTitle]),
+              let json = String(data: data, encoding: .utf8) else {
+            completion(nil)
+            return
+        }
+        let js = """
+        (function(){
+          var args = \(json);
+          var value = (args[0] || '').toUpperCase();
+          var targetTitle = args[1] || '';
+          function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          function visible(el){
+            if (!el || !el.getBoundingClientRect) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+          }
+          var hasVin = false;
+          var inputs = document.querySelectorAll('input, textarea');
+          for (var i = 0; i < inputs.length; i++) {
+            var ph = (inputs[i].getAttribute('placeholder') || '').toUpperCase();
+            if (ph.indexOf('VIN') >= 0 && visible(inputs[i])) { hasVin = true; break; }
+          }
+          var title = '';
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', 'header h1', 'header h2',
+                      '.van-nav-bar .van-ellipsis'];
+          for (var s = 0; s < sels.length && !title; s++) {
+            var els = [];
+            try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+            for (var j = 0; j < els.length; j++) {
+              if (visible(els[j]) &&
+                  norm(els[j].innerText || els[j].textContent || '') === targetTitle) {
+                title = targetTitle;
+                break;
+              }
+            }
+          }
+          if (!title) {
+            var topLimit = (window.innerHeight || 0) * 0.18;
+            var all = document.querySelectorAll(
+              'div, span, p, h1, h2, h3, header, nav, section, a');
+            for (var k = 0; k < all.length; k++) {
+              var el = all[k];
+              if (norm(el.innerText || el.textContent || '') !== targetTitle) continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              if (r.top < 0 || r.top > topLimit) continue;
+              var size = parseFloat(getComputedStyle(el).fontSize) || 0;
+              if (size >= (hasVin ? 14 : 18)) { title = targetTitle; break; }
+            }
+          }
+          var lines = ((document.body && document.body.innerText) || '')
+            .split(/\\r?\\n/)
+            .map(function(line){ return line.trim(); })
+            .filter(function(line){ return !!line; });
+          var relevant = [];
+          for (var n = 0; n < lines.length; n++) {
+            if (lines[n].indexOf('扫描成功') >= 0) {
+              relevant.push(lines.slice(n, n + 8).join('|'));
+            }
+          }
+          var successText = relevant.join('||');
+          var hash = 0;
+          for (var c = 0; c < successText.length; c++) {
+            hash = ((hash << 5) - hash + successText.charCodeAt(c)) | 0;
+          }
+          return {
+            title: title,
+            hasVin: hasVin ? '1' : '0',
+            hasSuccess: relevant.length ? '1' : '0',
+            hasValue: (value && successText.toUpperCase().indexOf(value) >= 0) ? '1' : '0',
+            signature: relevant.length ? (String(hash) + ':' + successText.length) : ''
+          };
+        })()
+        """
+        webView.evaluateJavaScript(js) { result, _ in
+            DispatchQueue.main.async {
+                completion(result as? [String: String])
+            }
+        }
+    }
+
+    private func offlineScanSnapshot(value: String,
+                                     targetTitle: String = "下线扫描") async -> [String: String]? {
+        await withCheckedContinuation { continuation in
+            fetchOfflineScanSnapshot(value: value, targetTitle: targetTitle) { snapshot in
+                continuation.resume(returning: snapshot)
+            }
+        }
+    }
+
+    /// 本次扫码填入后监听下线扫描成功信息：签名与填入前不同、且含
+    /// 本次后 6 位时，检测到立即自动进下线驳运（优先已记路由，
+    /// 否则快捷点击逻辑）。等填入/点确认流程结束后再跳，避免确认
+    /// 轮询误点下线驳运页的按钮。失败或无成功信息不跳。
+    private func startOfflineTransferWatch(value: String, scanToken: Int,
+                                           baseline: String,
+                                           scanTitle: String = "下线扫描",
+                                           parent: String = "下线管理",
+                                           transferTitle: String = "下线驳运") {
+        offlineTransferWatchTask?.cancel()
+        offlineTransferWatchTask = Task { @MainActor [weak self] in
+            for attempt in 0..<300 {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
+                if Task.isCancelled { return }
+                guard let self,
+                      self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled else { return }
+                let snapshot = await self.offlineScanSnapshot(value: value, targetTitle: scanTitle)
+                if Task.isCancelled { return }
+                guard self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled,
+                      snapshot?["title"] == scanTitle,
+                      snapshot?["hasSuccess"] == "1",
+                      let signature = snapshot?["signature"],
+                      !signature.isEmpty,
+                      signature != baseline,
+                      value.count < 6 || snapshot?["hasValue"] == "1" else {
+                    continue
+                }
+                // 等本次填入/自动点确认结束；填入失败时监听会被取消。
+                while self.offlineFillSucceededToken != scanToken {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    if Task.isCancelled { return }
+                    guard self.offlineScanToken == scanToken,
+                          self.offlineScanToTransferEnabled else { return }
+                }
+                if self.isQuickNavigating { continue }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+                guard self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled,
+                      !self.isQuickNavigating else { return }
+                self.offlineTransferWatchTask = nil
+                self.quickNavigate(parent: parent, child: transferTitle) { [weak self] _ in
+                    // 不只看快捷回调：路由跳转若整页刷新，回调可能失败，
+                    // 填入前还会再确认当前确实是下线驳运页。
+                    self?.fillOfflineTransferAfterNavigation(value: value,
+                                                             scanToken: scanToken,
+                                                             transferTitle: transferTitle)
+                }
+                return
+            }
+        }
+    }
+
+    /// 自动进下线驳运后，把刚才扫的后 6 位填入驳运页 VIN 输入框，
+    /// 触发 input/change/Enter/blur 并自动点「确认」一次（复用扫码
+    /// 填入逻辑，只点确认，不点提交/保存）。其它必填项不乱填，
+    /// 填完停下并 toast 提示。开关关/新扫码后不再填。
+    private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int,
+                                                    transferTitle: String = "下线驳运") {
+        Task { @MainActor [weak self] in
+            for _ in 0..<80 {
+                guard let self,
+                      self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled else { return }
+                let snapshot = await self.offlineScanSnapshot(
+                    value: value, targetTitle: transferTitle)
+                if Task.isCancelled { return }
+                guard self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled else { return }
+                if snapshot?["title"] == transferTitle,
+                   snapshot?["hasVin"] == "1" {
+                    self.performFillScannedValue(
+                        value, scanToken: scanToken, offlineBaseline: nil,
+                        toastLabel: "已自动填入\(transferTitle)") { [weak self] ok in
+                        if ok { self?.returnHomeAfterTransfer(scanToken: scanToken) }
+                    }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let self,
+                  self.offlineScanToken == scanToken,
+                  self.offlineScanToTransferEnabled else { return }
+            self.showToast("未找到\(transferTitle) VIN 输入框，请手动填入 \(value)")
+        }
+    }
+
+    /// 驳运填入确认后回主界面（首页），不要停在驳运页、更不要
+    /// 退到登录页。先等成功信息出现（最多约 5 秒，出现失败字样
+    /// 则停下让 Ws 看），然后 hash 跳已记首页路由 / 点「首页」页签，
+    /// 都不行才整页 load 首页（同站 session 还在时直接进首页；
+    /// 若落到登录页，自动登录会立即接管）。
+    private func returnHomeAfterTransfer(scanToken: Int) {
+        Task { @MainActor [weak self] in
+            for _ in 0..<50 {
+                guard let self, self.offlineScanToken == scanToken else { return }
+                let state = await self.pageStateText()
+                if state.contains("失败") || state.contains("错误") || state.contains("异常") {
+                    return
+                }
+                if state.contains("成功") || state.contains("完成") { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let self, self.offlineScanToken == scanToken else { return }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard self.offlineScanToken == scanToken else { return }
+            self.navigateHome()
+        }
+    }
+
+    private func pageStateText() async -> String {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(
+                "(document.body && document.body.innerText || '').slice(0, 2000)") { value, _ in
+                continuation.resume(returning: value as? String ?? "")
+            }
+        }
+    }
+
+    /// 回主界面：优先已记首页路由 hash 跳转（不整页 reload，
+    /// 不触发登出），其次点底部「首页」页签，最后整页 load 首页。
+    func navigateHome() {
+        let homeRoute = rememberedHomeRoute.flatMap { Self.sanitizedRoute($0) } ?? ""
+        guard let data = try? JSONSerialization.data(withJSONObject: [homeRoute]),
+              let json = String(data: data, encoding: .utf8) else {
+            loadHome(); return
+        }
+        let js = """
+        var savedHome = \(json)[0];
+        function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+        function markers(){
+          var text = (document.body && document.body.innerText) || '';
+          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理','选装车管理'];
+          var n = 0;
+          for (var i = 0; i < names.length; i++) if (text.indexOf(names[i]) >= 0) n++;
+          return n;
+        }
+        function hasPassword(){
+          var inputs = document.querySelectorAll('input');
+          for (var i = 0; i < inputs.length; i++) {
+            if ((inputs[i].type || '').toLowerCase() === 'password') {
+              var r = inputs[i].getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) return true;
+            }
+          }
+          return false;
+        }
+        if (markers() >= 3 && !hasPassword()) return 'home';
+        if (savedHome) {
+          try {
+            var u = new URL(savedHome);
+            if (u.origin === location.origin &&
+                u.pathname === location.pathname && u.search === location.search) {
+              if (u.hash && u.hash !== location.hash) location.hash = u.hash;
+              var waited = 0;
+              while (waited < 1200) {
+                await sleep(60); waited += 60;
+                if (markers() >= 3 && !hasPassword()) return 'home';
+              }
+            }
+          } catch(e) {}
+        }
+        var els = document.querySelectorAll('a, button, div, span, li, [role="button"]');
+        var best = null, bestArea = 0;
+        for (var j = 0; j < els.length; j++) {
+          var t = ((els[j].innerText || els[j].textContent || '') + '')
+            .replace(/[\\s\\u00a0\\u3000]+/g, '');
+          if (t !== '首页') continue;
+          var r2 = els[j].getBoundingClientRect();
+          if (r2.width <= 0 || r2.height <= 0) continue;
+          var area = r2.width * r2.height;
+          if (!best || area < bestArea) { best = els[j]; bestArea = area; }
+        }
+        if (best) {
+          try { best.click(); } catch(e) {}
+          var waited2 = 0;
+          while (waited2 < 1500) {
+            await sleep(60); waited2 += 60;
+            if (markers() >= 3 && !hasPassword()) return 'home';
+          }
+        }
+        return hasPassword() ? 'login' : 'fail';
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var code = ""
+                if case .success(let v) = result, let t = v as? String { code = t }
+                if code == "home" {
+                    self.showToast("已回到主界面")
+                } else if code == "login" {
+                    self.scheduleAutoFillRetries()
+                } else {
+                    self.loadHome()
+                }
+            }
+        }
+    }
+
+    private func performFillScannedValue(_ value: String, scanToken: Int,
+                                         offlineBaseline: String?,
+                                         toastLabel: String = "已填入",
+                                         onComplete: ((Bool) -> Void)? = nil) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let json = String(data: data, encoding: .utf8) else {
+            if offlineBaseline != nil, offlineScanToken == scanToken {
+                offlineTransferWatchTask?.cancel()
+                offlineTransferWatchTask = nil
+            }
+            showToast("已复制 \(value)，长按输入框粘贴")
+            return
+        }
+        let js = """
+          var v = \(json)[0];
+          function docs(root, out){
+            out.push(root);
+            try {
+              var frames = root.querySelectorAll('iframe');
+              for (var i = 0; i < frames.length; i++) {
+                try { if (frames[i].contentDocument) docs(frames[i].contentDocument, out); } catch(e) {}
+              }
+            } catch(e) {}
+            return out;
+          }
+          function usable(el){
+            if (!el) return false;
+            if (el.disabled || el.readOnly) return false;
+            var tag = el.tagName;
+            if (tag === 'INPUT') {
+              var t = (el.type || 'text').toLowerCase();
+              if (['hidden','checkbox','radio','file','submit','button','reset','image','password'].indexOf(t) >= 0) return false;
+            } else if (tag !== 'TEXTAREA' && !el.isContentEditable) {
+              return false;
+            }
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var s = el.ownerDocument.defaultView.getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden') return false;
+            return true;
+          }
+          var allDocs = docs(document, []);
+          var target = null;
+          // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
+          for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
+            var vinList = allDocs[d0].querySelectorAll('input, textarea');
+            for (var vi = 0; vi < vinList.length; vi++) {
+              var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
+              if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
+            }
+          }
+          for (var d = 0; d < allDocs.length && !target; d++) {
+            var marked = allDocs[d].querySelector('[data-vwms-target]');
+            if (usable(marked)) target = marked;
+          }
+          if (!target) {
+            for (var d2 = 0; d2 < allDocs.length && !target; d2++) {
+              var a = allDocs[d2].activeElement;
+              if (usable(a)) target = a;
+            }
+          }
+          if (!target) {
+            for (var d3 = 0; d3 < allDocs.length && !target; d3++) {
+              var list = allDocs[d3].querySelectorAll('input, textarea, [contenteditable="true"]');
+              for (var i = 0; i < list.length; i++) {
+                if (usable(list[i])) { target = list[i]; break; }
+              }
+            }
+          }
+          if (!target) return 'nofield';
+          function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+          function normText(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          function confirmButton(){
+            var best = null, bestArea = 0;
+            for (var d = 0; d < allDocs.length; d++) {
+              var els = allDocs[d].querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.disabled) continue;
+                var text = normText(el.innerText || el.textContent || el.value || '');
+                if (text !== '确认') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                var st = el.ownerDocument.defaultView.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                var area = r.width * r.height;
+                if (!best || area < bestArea) { best = el; bestArea = area; }
+              }
+            }
+            return best;
+          }
+          function tapEl(el){
+            var r = el.getBoundingClientRect();
+            var x = r.left + r.width / 2, y = r.top + r.height / 2;
+            var win = el.ownerDocument.defaultView || window;
+            ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click']
+              .forEach(function(type){
+                var ev = null;
+                try {
+                  if (type.indexOf('pointer') === 0 && win.PointerEvent) {
+                    ev = new win.PointerEvent(type, {bubbles:true, cancelable:true, composed:true,
+                      clientX:x, clientY:y, pointerId:1, pointerType:'touch', isPrimary:true});
+                  } else if (type.indexOf('touch') === 0 && win.TouchEvent) {
+                    var touch = null;
+                    try { touch = new win.Touch({identifier:1, target:el,
+                      clientX:x, clientY:y, screenX:x, screenY:y, pageX:x, pageY:y}); } catch(e) {}
+                    var touches = touch ? [touch] : [];
+                    ev = new win.TouchEvent(type, {bubbles:true, cancelable:true, composed:true,
+                      touches:(type === 'touchend' ? [] : touches),
+                      targetTouches:(type === 'touchend' ? [] : touches),
+                      changedTouches:touches});
+                  } else if (win.MouseEvent) {
+                    ev = new win.MouseEvent(type, {bubbles:true, cancelable:true, composed:true,
+                      clientX:x, clientY:y, button:0, buttons:1, view:win});
+                  }
+                } catch(e) { ev = null; }
+                if (!ev) {
+                  ev = el.ownerDocument.createEvent('Event');
+                  ev.initEvent(type, true, true);
+                }
+                try { el.dispatchEvent(ev); } catch(e) {}
+              });
+          }
+          target.focus();
+          if (target.isContentEditable) {
+            target.textContent = v;
+          } else {
+            var proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
+          }
+          target.dispatchEvent(new Event('input', {bubbles: true}));
+          target.dispatchEvent(new Event('change', {bubbles: true}));
+          // 模拟回车 + 失焦，促使页面按 VIN 自动查询加载结果。
+          // 只发按键事件，不点任何提交/确认按钮。
+          var win = target.ownerDocument.defaultView || window;
+          ['keydown', 'keypress', 'keyup'].forEach(function(type){
+            var ev;
+            try {
+              ev = new win.KeyboardEvent(type, {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true});
+            } catch(e) {
+              ev = target.ownerDocument.createEvent('Event');
+              ev.initEvent(type, true, true);
+              ev.key = 'Enter';
+            }
+            try { Object.defineProperty(ev, 'keyCode', {value: 13}); } catch(e) {}
+            try { Object.defineProperty(ev, 'which', {value: 13}); } catch(e) {}
+            target.dispatchEvent(ev);
+          });
+          target.blur();
+          target.removeAttribute('data-vwms-target');
+          // 轮询约 3 秒等「确认」按钮出现（查询结果/弹窗），出现点一次。
+          var waited = 0;
+          while (waited <= 3000) {
+            var btn = confirmButton();
+            if (btn) { tapEl(btn); return 'confirmed'; }
+            await sleep(60);
+            waited += 60;
+          }
+          return 'filled';
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var code = ""
+                if case .success(let resultValue) = result,
+                   let text = resultValue as? String {
+                    code = text
+                }
+                switch code {
+                case "confirmed":
+                    if self.offlineScanToken == scanToken {
+                        self.offlineFillSucceededToken = scanToken
+                    }
+                    self.showToast("\(toastLabel) \(value) 并点确认")
+                    onComplete?(true)
+                case "filled":
+                    if self.offlineScanToken == scanToken {
+                        self.offlineFillSucceededToken = scanToken
+                    }
+                    self.showToast("\(toastLabel) \(value)")
+                    onComplete?(true)
+                default:
+                    if offlineBaseline != nil,
+                       self.offlineScanToken == scanToken {
+                        self.offlineTransferWatchTask?.cancel()
+                        self.offlineTransferWatchTask = nil
+                    }
+                    self.showToast("已复制 \(value)，点输入框长按粘贴")
+                    onComplete?(false)
+                }
+            }
+        }
+    }
+
+
+    // MARK: 快捷直达
+
+    @Published var isQuickNavigating = false
+
+    /// 快捷直达：按文字匹配点击一级模块，轮询等待二级子项出现后点击。
+    /// 文字匹配宽容（去空白后精确优先、包含次之，取文本最短的可见元素）；
+    /// 点击派发真实触摸/指针事件序列，目标及其向上 3 层祖先逐层尝试，
+    /// 每层点完检查页面是否变化，成功即停（页面可能只认触摸事件，
+    /// 或点击处理绑在卡片祖先上，单纯 el.click() 点文字没反应）。
+    /// 已在二级页时直接点子项；找不到时点「首页」或自动返回上一级
+    /// （最多 2 级）再重试；失败按卡住的步骤提示，方便截图反馈。
+    /// 只点菜单入口，不点任何提交/确认按钮。
+    /// 已记住目标页路由时优先直接跳路由（真机证实首页模拟点击一级
+    /// 模块无效、二级页点子项有效，路由直达绕开首页点击）。
+    func quickNavigate(parent: String, child: String,
+                       completion: ((Bool) -> Void)? = nil) {
+        guard !isQuickNavigating else { return }
+        isQuickNavigating = true
+        showToast("正在打开\(child)…")
+        let body = """
+        function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+        function docs(root, out){
+          out.push(root);
+          try {
+            var frames = root.querySelectorAll('iframe');
+            for (var i = 0; i < frames.length; i++) {
+              try { if (frames[i].contentDocument) docs(frames[i].contentDocument, out); } catch(e) {}
+            }
+          } catch(e) {}
+          return out;
+        }
+        function visible(el){
+          if (!el || !el.getBoundingClientRect) return false;
+          var r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          var s = el.ownerDocument.defaultView.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+        function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+        // 宽容文字匹配：去空白后精确优先，包含次之；
+        // 同级取文本最短、面积最小的可见元素（卡片里的文字标签）。
+        function findText(text){
+          var want = norm(text);
+          var all = docs(document, []);
+          var best = null, bestScore = null;
+          for (var d = 0; d < all.length; d++) {
+            var els = all[d].querySelectorAll('a, button, div, span, li, p, td, section, article, [role="button"]');
+            for (var i = 0; i < els.length; i++) {
+              var el = els[i];
+              var t = norm(el.innerText || el.textContent || '');
+              if (!t) continue;
+              var exact = (t === want);
+              if (!exact && t.indexOf(want) < 0) continue;
+              if (!exact && t.length > want.length + 6) continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              var score = [(exact ? 0 : 1), t.length, r.width * r.height];
+              if (!bestScore || score[0] < bestScore[0] ||
+                  (score[0] === bestScore[0] && (score[1] < bestScore[1] ||
+                   (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
+                best = el; bestScore = score;
+              }
+            }
+          }
+          return best;
+        }
+        function pageMark(){
+          try { return location.href + '|' + norm((document.body && document.body.innerText) || '').slice(0, 300); }
+          catch(e) { return ''; }
+        }
+        function hasVinInput(){
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            var list = all[d].querySelectorAll('input, textarea');
+            for (var i = 0; i < list.length; i++) {
+              var ph = (list[i].getAttribute('placeholder') || '').toUpperCase();
+              if (ph.indexOf('VIN') >= 0 && visible(list[i])) return true;
+            }
+          }
+          return false;
+        }
+        // 派发一个带坐标的事件；构造器不支持时退回普通 Event 并补属性。
+        function fire(el, type, x, y){
+          var win = el.ownerDocument.defaultView || window;
+          var ev = null;
+          try {
+            if (type.indexOf('pointer') === 0 && win.PointerEvent) {
+              ev = new win.PointerEvent(type, {bubbles: true, cancelable: true, composed: true,
+                clientX: x, clientY: y, screenX: x, screenY: y,
+                pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1});
+            } else if (type.indexOf('touch') === 0 && win.TouchEvent) {
+              var touch = null;
+              try {
+                touch = new win.Touch({identifier: 1, target: el,
+                  clientX: x, clientY: y, screenX: x, screenY: y, pageX: x, pageY: y});
+              } catch(e) {}
+              var touches = touch ? [touch] : [];
+              ev = new win.TouchEvent(type, {bubbles: true, cancelable: true, composed: true,
+                touches: (type === 'touchend' ? [] : touches),
+                targetTouches: (type === 'touchend' ? [] : touches),
+                changedTouches: touches});
+            } else if (win.MouseEvent) {
+              ev = new win.MouseEvent(type, {bubbles: true, cancelable: true, composed: true,
+                clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 1, view: win});
+            }
+          } catch(e) { ev = null; }
+          if (!ev) {
+            ev = el.ownerDocument.createEvent('Event');
+            ev.initEvent(type, true, true);
+            try { ev.clientX = x; ev.clientY = y; } catch(e) {}
+          }
+          try { el.dispatchEvent(ev); } catch(e) {}
+        }
+        function fireTap(el){
+          try { el.scrollIntoView({block: 'center'}); } catch(e) {}
+          var r = el.getBoundingClientRect();
+          var x = r.left + r.width / 2;
+          var y = r.top + r.height / 2;
+          var seq = ['pointerdown', 'mousedown', 'touchstart',
+                     'pointerup', 'mouseup', 'touchend', 'click'];
+          for (var i = 0; i < seq.length; i++) fire(el, seq[i], x, y);
+        }
+        // 目标及向上 3 层祖先逐层真实点击；每层点完轮询 check，
+        // 成功即停，避免多层重复触发。check 返回 true 表示已生效。
+        async function tapChain(el, check){
+          var chain = [];
+          function pushCand(c){
+            if (c && visible(c) && chain.indexOf(c) < 0 &&
+                c.tagName !== 'BODY' && c.tagName !== 'HTML') chain.push(c);
+          }
+          pushCand(el);
+          // 首页模块卡片：文字中心坐标处最上层元素（可能盖着图标/遮罩，
+          // 事件绑在它身上，点文字本身没反应）。
+          try {
+            el.scrollIntoView({block: 'center'});
+            var er = el.getBoundingClientRect();
+            var top = el.ownerDocument.elementFromPoint(
+              er.left + er.width / 2, er.top + er.height / 2);
+            pushCand(top);
+          } catch(e) {}
+          var cur = el;
+          var levels = 0;
+          while (cur && levels < 4) {
+            pushCand(cur);
+            cur = cur.parentElement;
+            levels++;
+          }
+          // 卡片容器：向上找面积明显变大的祖先（整张卡片可点时点它）。
+          try {
+            var base = el.getBoundingClientRect();
+            var baseArea = Math.max(base.width * base.height, 1);
+            var anc = el.parentElement;
+            var depth = 0;
+            while (anc && depth < 6) {
+              var ar = anc.getBoundingClientRect();
+              if (ar.width * ar.height >= baseArea * 6 && ar.width >= 120) {
+                pushCand(anc);
+                break;
+              }
+              anc = anc.parentElement;
+              depth++;
+            }
+          } catch(e) {}
+          chain = chain.slice(0, 7);
+          for (var i = 0; i < chain.length; i++) {
+            fireTap(chain[i]);
+            if (check()) return true;
+            var waited = 0;
+            while (waited < 400) {
+              await sleep(40);
+              waited += 40;
+              if (check()) return true;
+            }
+          }
+          return check();
+        }
+        async function waitFor(text, timeoutMs){
+          var waited = 0;
+          while (waited <= timeoutMs) {
+            var el = findText(text);
+            if (el) return el;
+            await sleep(40);
+            waited += 40;
+          }
+          return null;
+        }
+        // 子项别名兼容（如无计划移位（驳运）/无计划移位(驳运)/无计划移位）。
+        var childNames = ((childAliases || child) + '').split('|');
+        function findChild(){
+          for (var i = 0; i < childNames.length; i++) {
+            var el = findText(childNames[i]);
+            if (el) return el;
+          }
+          return null;
+        }
+        async function waitForChild(timeoutMs){
+          var waited = 0;
+          while (waited <= timeoutMs) {
+            var el = findChild();
+            if (el) return el;
+            await sleep(40);
+            waited += 40;
+          }
+          return null;
+        }
+        function isChildTitle(t){
+          for (var i = 0; i < childNames.length; i++) {
+            if (t === norm(childNames[i])) return true;
+          }
+          return false;
+        }
+        // 返回上一级：先真实点击页面左上返回元素，找不到用 history.back()。
+        async function goBack(){
+          var sels = ['.van-nav-bar__left', '.van-icon-arrow-left',
+                      '[class*="nav-bar__left"]', '[class*="icon-arrow-left"]',
+                      '.van-nav-bar .van-icon'];
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            for (var s = 0; s < sels.length; s++) {
+              var els = [];
+              try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
+              for (var i = 0; i < els.length; i++) {
+                if (!visible(els[i])) continue;
+                var before = pageMark();
+                var ok = await tapChain(els[i], function(){ return pageMark() !== before; });
+                if (ok) return true;
+                // 点了没反应也算尝试过，交给外层决定是否再返回。
+                return false;
+              }
+            }
+          }
+          try {
+            var beforeH = pageMark();
+            history.back();
+            var waited = 0;
+            while (waited <= 1000) {
+              await sleep(40);
+              waited += 40;
+              if (pageMark() !== beforeH) return true;
+            }
+          } catch(e) {}
+          return false;
+        }
+        function navTitle(){
+          if (isChildTitle(norm(document.title || ''))) return norm(child);
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', '.van-nav-bar .van-ellipsis'];
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            for (var s = 0; s < sels.length; s++) {
+              var els = [];
+              try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
+              for (var i = 0; i < els.length; i++) {
+                if (visible(els[i]) &&
+                    isChildTitle(norm(els[i].innerText || els[i].textContent || ''))) {
+                  return norm(child);
+                }
+              }
+            }
+          }
+          // 顶部 18% 区域大字号精确文字（与路由学习脚本同一判定）。
+          var topLimit = (window.innerHeight || 0) * 0.18;
+          for (var d2 = 0; d2 < all.length; d2++) {
+            var els2 = all[d2].querySelectorAll(
+              'div, span, p, h1, h2, h3, header, nav, section, a');
+            for (var j = 0; j < els2.length; j++) {
+              var el = els2[j];
+              if (!isChildTitle(norm(el.innerText || el.textContent || ''))) continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              if (r.top < 0 || r.top > topLimit) continue;
+              var win = el.ownerDocument.defaultView || window;
+              var size = parseFloat(win.getComputedStyle(el).fontSize) || 0;
+              if (size >= 14) return norm(child);
+            }
+          }
+          return '';
+        }
+        function arrived(){
+          return navTitle() === norm(child) || (hasVinInput() && !!findChild());
+        }
+        // 路由记忆直达：已记住目标页 URL 时直接跳，轮询确认到达；
+        // 跳不过去（路由失效/被登录拦截）再落回下面的模拟点击。
+        if (savedRoute) {
+          if (arrived()) return 'ok';
+          var hashOnly = false;
+          try {
+            var u = new URL(savedRoute);
+            if (u.origin === location.origin) {
+              if (u.pathname === location.pathname && u.search === location.search) {
+                // SPA hash 路由：只改 hash，不整页 reload，快得多。
+                hashOnly = true;
+                if (u.hash && u.hash !== location.hash) location.hash = u.hash;
+              } else if (u.href !== location.href) {
+                location.href = u.href;
+              }
+            }
+          } catch(e) {}
+          if (arrived()) return 'ok';
+          // hash 跳转通常几百毫秒内到达；等不到再落回模拟点击，
+          // 不再干等满 3 秒（hash 已相同说明路由没变，更应早落回）。
+          var routeTimeout = hashOnly ? 800 : 2000;
+          var routeWaited = 0;
+          while (routeWaited < routeTimeout) {
+            await sleep(40);
+            routeWaited += 40;
+            if (arrived()) return 'ok';
+          }
+        }
+        var deadline = Date.now() + 10000;
+        var backs = 0;
+        var enteredParent = false;
+        while (Date.now() < deadline) {
+          // 已在操作页（有 VIN 输入框且子项文字是标题）：直接算到达。
+          if (hasVinInput() && findChild() && !findText(parent)) return 'ok';
+          // 已在二级页（子项直接可见）：真实点击子项，页面变化算成功。
+          var childEl = findChild();
+          // 二级页标题就是一级模块名，所以子项可见时优先点子项。
+          if (childEl) {
+            var beforeChild = pageMark();
+            var childOk = await tapChain(childEl, function(){
+              return pageMark() !== beforeChild || hasVinInput();
+            });
+            return childOk ? 'ok' : 'child-no-reaction';
+          }
+          var parentEl = findText(parent);
+          if (!parentEl) {
+            // 首页底部有「首页」页签时先点它再找一级模块。
+            var homeEl = findText('首页');
+            if (homeEl) {
+              var beforeHome = pageMark();
+              await tapChain(homeEl, function(){
+                return pageMark() !== beforeHome || !!findText(parent);
+              });
+              parentEl = await waitFor(parent, 1200);
+            }
+          }
+          if (parentEl) {
+            var beforeParent = pageMark();
+            var parentOk = await tapChain(parentEl, function(){
+              return !!findChild() || pageMark() !== beforeParent;
+            });
+            if (!parentOk) return 'parent-no-reaction';
+            enteredParent = true;
+            var target = await waitForChild(1500);
+            if (!target) return 'child-notfound';
+            var beforeTarget = pageMark();
+            var targetOk = await tapChain(target, function(){
+              return pageMark() !== beforeTarget || hasVinInput();
+            });
+            return targetOk ? 'ok' : 'child-no-reaction';
+          }
+          if (backs >= 2) break;
+          backs++;
+          var wentBack = await goBack();
+          if (!wentBack && backs >= 2) break;
+          await sleep(60);
+        }
+        return enteredParent ? 'child-notfound' : 'parent-notfound';
+        """
+        webView.callAsyncJavaScript(body,
+                                    arguments: ["parent": parent, "child": child,
+                                                "childAliases": (Self.quickChildAliases[child] ?? [child]).joined(separator: "|"),
+                                                "savedRoute": rememberedRoutes[child] ?? ""],
+                                    in: nil,
+                                    in: .page) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isQuickNavigating = false
+                var code = "notfound"
+                if case .success(let value) = result, let text = value as? String {
+                    code = text
+                }
+                switch code {
+                case "ok":
+                    self.showToast("已打开\(child)")
+                    completion?(true)
+                case "parent-no-reaction":
+                    self.showToast("点\(parent)没反应，请截图反馈")
+                    completion?(false)
+                case "child-notfound":
+                    self.showToast("进了\(parent)，没找到\(child)，请截图反馈")
+                    completion?(false)
+                case "child-no-reaction":
+                    self.showToast("点\(child)没反应，请截图反馈")
+                    completion?(false)
+                case "parent-notfound":
+                    self.showToast("没找到\(parent)入口，请手动点")
+                    completion?(false)
+                default:
+                    self.showToast("没找到\(child)入口，请手动点")
+                    completion?(false)
+                }
+            }
+        }
+    }
+
+    // MARK: 点 VIN 框自动扫码
+
+    /// 注入网页：点/聚焦 placeholder 含 VIN 的输入框时拦截键盘，
+    /// 通知原生打开扫码。扫码取消后原生调 __vwmsVinTapSkipNext，
+    /// 下一次点框放行手动输入，再下一次恢复拦截。
+    static func vinTapScript(enabled: Bool) -> String {
+        return """
+        (function(){
+          if (window.__vwmsVinTapInstalled) return;
+          window.__vwmsVinTapInstalled = true;
+          window.__vwmsVinTapScanEnabled = \(enabled ? "true" : "false");
+          var skipNext = false;
+          var allowUntil = 0;
+          var awaiting = false;
+          var awaitingTimer = null;
+          var lastPointerAt = 0;
+          function setAwaiting(){
+            awaiting = true;
+            if (awaitingTimer) clearTimeout(awaitingTimer);
+            // 等待标记 3 秒自动重置：原生没打开扫码页时，
+            // 下一次点框仍能重新触发，不会一直卡住不跳。
+            awaitingTimer = setTimeout(function(){ awaiting = false; }, 3000);
+          }
+          function clearAwaiting(){
+            awaiting = false;
+            if (awaitingTimer) { clearTimeout(awaitingTimer); awaitingTimer = null; }
+          }
+          window.__vwmsVinTapSkipNext = function(){ skipNext = true; clearAwaiting(); };
+          window.__vwmsVinTapReset = function(){ clearAwaiting(); };
+          function isVinInput(el){
+            if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+            if (el.disabled || el.readOnly) return false;
+            var ph = (el.getAttribute('placeholder') || '').toUpperCase();
+            return ph.indexOf('VIN') >= 0;
+          }
+          // 事件委托挂 document（capture）：不绑单个元素，
+          // SPA 重渲染换掉输入框也不失效。点 VIN 输入框本身、
+          // 或它所在行容器（VIN 标签/扫码图标区域）都触发：
+          // 向上找高度不超过约 100px、内含 VIN 输入框的祖先行，
+          // 避免点页面其它区域误触发。
+          function findVinInput(target, x, y){
+            if (isVinInput(target)) return target;
+            var cur = target;
+            for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              if (r && r.height > 0 && r.height <= 100) {
+                var inputs = cur.querySelectorAll('input, textarea');
+                for (var i = 0; i < inputs.length; i++) {
+                  if (isVinInput(inputs[i])) return inputs[i];
+                }
+              }
+              cur = cur.parentElement;
+            }
+            // 网页原扫码图标（VIN 框右侧）：图标可能不在同一行容器内，
+            // 按「图标特征 + 与 VIN 输入框同一水平带」判定，拦截其点击
+            // （capture 阶段 preventDefault+stopPropagation，网页慢扫码
+            // 打不开），改开原生扫码页。
+            var iconish = false;
+            cur = target;
+            for (var d2 = 0; d2 < 4 && cur; d2++) {
+              var hint = (((cur.className || '') + '') + ' ' + (cur.id || '') + ' '
+                + (cur.getAttribute && (cur.getAttribute('aria-label') || '')) + ' '
+                + (cur.getAttribute && (cur.getAttribute('title') || ''))).toLowerCase();
+              if (hint.indexOf('scan') >= 0 || hint.indexOf('qrcode') >= 0
+                  || hint.indexOf('qr-code') >= 0 || hint.indexOf('camera') >= 0
+                  || hint.indexOf('扫码') >= 0 || hint.indexOf('扫描') >= 0) {
+                iconish = true;
+                break;
+              }
+              cur = cur.parentElement;
+            }
+            var allInputs = document.querySelectorAll('input, textarea');
+            for (var j = 0; j < allInputs.length; j++) {
+              if (!isVinInput(allInputs[j])) continue;
+              var ir = allInputs[j].getBoundingClientRect();
+              var sameBand = (typeof y === 'number')
+                && y >= ir.top - 30 && y <= ir.bottom + 30;
+              var rightSide = (typeof x === 'number') && x >= ir.left;
+              if (sameBand && (iconish || rightSide)) return allInputs[j];
+              if (iconish && sameBand) return allInputs[j];
+            }
+            return null;
+          }
+          function handle(target, e){
+            if (!window.__vwmsVinTapScanEnabled) return false;
+            var el = findVinInput(target, e && e.clientX, e && e.clientY);
+            if (!el) return false;
+            var now = Date.now();
+            if (now < allowUntil) return false;
+            if (skipNext) {
+              skipNext = false;
+              allowUntil = now + 1200;
+              return false;
+            }
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            try { el.blur(); } catch(err) {}
+            if (awaiting) return true;
+            setAwaiting();
+            try {
+              window.webkit.messageHandlers.vwmsCred.postMessage({type: 'vinTapScan'});
+            } catch(err) { clearAwaiting(); }
+            return true;
+          }
+          ['pointerdown', 'touchstart', 'click', 'touchend', 'mouseup'].forEach(function(type){
+            document.addEventListener(type, function(e){
+              lastPointerAt = Date.now();
+              handle(e.target, e);
+            }, true);
+          });
+          document.addEventListener('focusin', function(e){
+            // 指针事件已处理过的聚焦不重复拦截；纯键盘/程序聚焦才走这里。
+            if (Date.now() - lastPointerAt < 800) return;
+            if (handle(e.target, null)) {
+              try { e.target.blur(); } catch(err) {}
+            }
+          }, true);
+        })();
+        """
+    }
+
+    func pushVinTapScanSetting() {
+        let flag = vinTapScanEnabled ? "true" : "false"
+        webView.evaluateJavaScript(
+            "window.__vwmsVinTapScanEnabled = \(flag);", completionHandler: nil)
+    }
+
+    /// 网页点 VIN 框请求扫码：开关开且不重复时通知界面打开扫码页。
+    func handleVinTapScanRequest() {
+        guard vinTapScanEnabled else { return }
+        let now = Date()
+        if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
+        lastVinTapScanAt = now
+        vinTapScanActive = true
+        onRequestScan?()
+    }
+
+    /// 扫码成功：清等待标记，下次点 VIN 框继续扫码。
+    func scanCompleted() {
+        vinTapScanActive = false
+        lastVinTapScanAt = nil
+        webView.evaluateJavaScript(
+            "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
+            completionHandler: nil)
+    }
+
+    /// 扫码取消：若是点 VIN 框触发的，下一次点框放行手动输入。
+    func scanCancelled() {
+        lastVinTapScanAt = nil
+        if vinTapScanActive {
+            vinTapScanActive = false
+            webView.evaluateJavaScript(
+                "window.__vwmsVinTapSkipNext && window.__vwmsVinTapSkipNext();",
+                completionHandler: nil)
+            showToast("已取消，再点 VIN 框可手动输入")
+        } else {
+            webView.evaluateJavaScript(
+                "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
+                completionHandler: nil)
+        }
+    }
+
+    // MARK: 账号密码自动记录与填充
+
+    /// 注入网页：检测密码框；点登录/提交/回车时把账号密码发给原生；
+    /// 密码框出现时通知原生自动填充。只在上汽域名页面由原生侧校验接收。
+    static let credentialScript = """
+    (function(){
+      if (window.__vwmsCredInstalled) return;
+      window.__vwmsCredInstalled = true;
+      function visible(el){
+        if (!el || el.disabled) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var s = getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden';
+      }
+      function fields(){
+        var pw = null;
+        var inputs = document.querySelectorAll('input');
+        for (var i = 0; i < inputs.length; i++) {
+          if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) { pw = inputs[i]; break; }
+        }
+        if (!pw) return null;
+        var user = null;
+        for (var j = 0; j < inputs.length; j++) {
+          if (inputs[j] === pw) break;
+          var t = (inputs[j].type || 'text').toLowerCase();
+          if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
+        }
+        if (!user) {
+          for (var k = 0; k < inputs.length; k++) {
+            if (inputs[k] === pw) continue;
+            var t2 = (inputs[k].type || 'text').toLowerCase();
+            if (['text','email','tel','number',''].indexOf(t2) < 0) continue;
+            if (!visible(inputs[k]) || inputs[k].readOnly) continue;
+            var hint = ((inputs[k].placeholder || '') + (inputs[k].name || '') + (inputs[k].id || '')).toLowerCase();
+            if (/user|account|账号|帐号|用户名|工号/.test(hint)) { user = inputs[k]; break; }
+            if (!user) user = inputs[k];
+          }
+        }
+        return user ? {user: user, pw: pw} : null;
+      }
+      function send(){
+        var f = fields();
+        if (!f) return;
+        var u = (f.user.value || '').trim();
+        var p = f.pw.value || '';
+        if (!u || !p) return;
+        try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'credential', username:u, password:p}); } catch(e) {}
+      }
+      function ready(){
+        if (fields()) {
+          try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'loginReady'}); } catch(e) {}
+        }
+      }
+      document.addEventListener('submit', function(){ send(); }, true);
+      document.addEventListener('click', function(e){
+        var el = e.target;
+        for (var depth = 0; el && depth < 6; depth++, el = el.parentElement) {
+          var text = ((el.innerText || el.value || '') + '').replace(/\s+/g, '');
+          if ((el.type || '').toLowerCase() === 'submit'
+              || text === '登录' || text === '登陆' || text === '立即登录') { send(); return; }
+        }
+      }, true);
+      document.addEventListener('keydown', function(e){
+        if (e.key === 'Enter' && e.target && (e.target.type || '').toLowerCase() === 'password') send();
+      }, true);
+      var lastReady = 0;
+      var lastSentCred = '';
+      var lastInside = 0;
+      function checkReady(){
+        var now = Date.now();
+        var f = fields();
+        if (f) {
+          if (now - lastReady >= 1000) { lastReady = now; ready(); }
+          // 账号密码都填了就先报给原生暂存（原生等确认进站内才存），
+          // 登录按钮是 div 等非标准元素时也不会漏存导致每次手输。
+          var key = (f.user.value || '').trim() + '|' + (f.pw.value || '').length;
+          if (f.user.value && f.pw.value && key !== lastSentCred) {
+            lastSentCred = key; send();
+          }
+          return;
+        }
+        // 已在站内（模块卡片出现且无密码框）：通知原生重置自动登录计数。
+        if (now - lastInside >= 3000) {
+          var text = (document.body && document.body.innerText) || '';
+          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          var n = 0;
+          for (var i = 0; i < names.length; i++) if (text.indexOf(names[i]) >= 0) n++;
+          if (n >= 3) {
+            lastInside = now;
+            try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'inside'}); } catch(e) {}
+          }
+        }
+      }
+      setInterval(checkReady, 1000);
+      try {
+        new MutationObserver(checkReady).observe(document.documentElement, {childList:true, subtree:true});
+      } catch(e) {}
+      setTimeout(checkReady, 300);
+      setTimeout(checkReady, 1200);
+    })();
+    """
+
+
+    /// 注入网页：轮询 + MutationObserver 持续检测当前页标题，
+    /// 多路判定（document.title / 导航标题选择器 / 视口顶部大字号
+    /// 精确文字，VIN 输入框佐证），命中快捷目标页即把完整 URL
+    /// 报给原生持久化。1.2.5 只认 .van-nav-bar__title 等选择器，
+    /// 真机标题元素不命中导致路由没记住，故放宽判定。
+    static let routeScript = """
+    (function(){
+      if (window.__vwmsRouteInstalled) return;
+      window.__vwmsRouteInstalled = true;
+      var targets = ['入库扫描','入库检查','下线扫描',
+                     '下线驳运','入库驳运','无计划移位（驳运）'];
+      // 页面写法别名 → 规范名（无计划移位三种写法都记到同一快捷项）。
+      var aliases = {'无计划移位(驳运)': '无计划移位（驳运）',
+                     '无计划移位': '无计划移位（驳运）'};
+      function canon(t){ return aliases[t] || t; }
+      function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+      function visible(el){
+        if (!el || !el.getBoundingClientRect) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+      }
+      function hasVinInput(){
+        var list = document.querySelectorAll('input, textarea');
+        for (var i = 0; i < list.length; i++) {
+          var ph = (list[i].getAttribute('placeholder') || '').toUpperCase();
+          if (ph.indexOf('VIN') >= 0 && visible(list[i])) return true;
+        }
+        return false;
+      }
+      function detectTitle(){
+        var dt = norm(document.title || '');
+        if (targets.indexOf(canon(dt)) >= 0) return canon(dt);
+        var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                    '[class*="navbar__title"]', '[class*="navBar__title"]',
+                    '[class*="nav-title"]', '[class*="page-title"]',
+                    '[class*="header-title"]', 'header h1', 'header h2',
+                    '.van-nav-bar .van-ellipsis'];
+        for (var s = 0; s < sels.length; s++) {
+          var els = [];
+          try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+          for (var i = 0; i < els.length; i++) {
+            if (!visible(els[i])) continue;
+            var t = canon(norm(els[i].innerText || els[i].textContent || ''));
+            if (targets.indexOf(t) >= 0) return t;
+          }
+        }
+        // 顶部区域大字号精确文字：操作页标题在视口顶部居中，
+        // 二级页同名卡片在更下方，不会误报。
+        var vin = hasVinInput();
+        var topLimit = (window.innerHeight || 0) * 0.18;
+        var all = document.querySelectorAll(
+          'div, span, p, h1, h2, h3, header, nav, section, a');
+        var best = '', bestSize = 0;
+        for (var j = 0; j < all.length; j++) {
+          var el = all[j];
+          var text = canon(norm(el.innerText || el.textContent || ''));
+          if (targets.indexOf(text) < 0) continue;
+          if (!visible(el)) continue;
+          var r = el.getBoundingClientRect();
+          if (r.top < 0 || r.top > topLimit) continue;
+          var size = parseFloat(getComputedStyle(el).fontSize) || 0;
+          if (size < (vin ? 14 : 16)) continue;
+          if (size > bestSize) { best = text; bestSize = size; }
+        }
+        return best;
+      }
+      var lastSent = '';
+      function isHome(){
+        var inputs = document.querySelectorAll('input');
+        for (var i = 0; i < inputs.length; i++) {
+          if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) return false;
+        }
+        var text = (document.body && document.body.innerText) || '';
+        var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理','选装车管理'];
+        var n = 0;
+        for (var j = 0; j < names.length; j++) if (text.indexOf(names[j]) >= 0) n++;
+        return n >= 3;
+      }
+      function check(){
+        var title = detectTitle();
+        if (!title) {
+          if (isHome()) {
+            var homeKey = 'home|' + location.href;
+            if (homeKey !== lastSent) {
+              lastSent = homeKey;
+              try {
+                window.webkit.messageHandlers.vwmsCred.postMessage(
+                  {type: 'homeRoute', url: location.href});
+              } catch(e) {}
+            }
+          } else { lastSent = ''; }
+          return;
+        }
+        var key = title + '|' + location.href;
+        if (key === lastSent) return;
+        lastSent = key;
+        try {
+          window.webkit.messageHandlers.vwmsCred.postMessage(
+            {type: 'route', child: title, url: location.href});
+        } catch(e) {}
+      }
+      var timer = null;
+      function schedule(){
+        if (timer) return;
+        timer = setTimeout(function(){ timer = null; check(); }, 300);
+      }
+      window.addEventListener('hashchange', schedule);
+      window.addEventListener('popstate', schedule);
+      try {
+        new MutationObserver(schedule).observe(document.documentElement,
+          {childList: true, subtree: true, characterData: true});
+      } catch(e) {}
+      setInterval(check, 800);
+      setTimeout(check, 300);
+      setTimeout(check, 1200);
+    })();
+    """
+
+    func rememberRoute(child: String, url: String) {
+        guard Self.quickRouteTargets.contains(child),
+              let clean = Self.sanitizedRoute(url) else { return }
+        if rememberedRoutes[child] == clean { return }
+        rememberedRoutes[child] = clean
+        UserDefaults.standard.set(rememberedRoutes, forKey: "vwms.quick.routes")
+    }
+
+    func rememberHomeRoute(url: String) {
+        guard let clean = Self.sanitizedRoute(url) else { return }
+        if rememberedHomeRoute == clean { return }
+        rememberedHomeRoute = clean
+        UserDefaults.standard.set(clean, forKey: "vwms.home.route")
+    }
+
+    /// 手动点登录时捕获账号密码：不弹确认，等检测到登录成功
+    /// （密码框消失且已进入站内页面）后直接存 Keychain 并提示。
+    func handleCapturedCredential(_ credential: SavedCredential) {
+        if let existing = CredentialStore.load(),
+           existing.username == credential.username,
+           existing.password == credential.password {
+            savedUsername = existing.username
+            pendingCapturedCredential = nil
+            return
+        }
+        pendingCapturedCredential = credential
+        startCredentialSaveWatch()
+    }
+
+    private func startCredentialSaveWatch() {
+        credentialSaveWatchTask?.cancel()
+        credentialSaveWatchTask = Task { [weak self] in
+            // 登录跳转/SPA 渲染需要时间：约 20 秒内反复检测是否已离开登录页。
+            for _ in 0..<28 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                if await self.checkPendingCredentialSaveOnce() { return }
+            }
+        }
+    }
+
+    /// 页面加载完成/回到前台时也补检一次待保存账号。
+    func checkPendingCredentialSave() {
+        guard pendingCapturedCredential != nil else { return }
+        Task { [weak self] in
+            _ = await self?.checkPendingCredentialSaveOnce()
+        }
+    }
+
+    /// 返回 true 表示待保存账号已处理完（已保存或已无需保存）。
+    @discardableResult
+    private func checkPendingCredentialSaveOnce() async -> Bool {
+        guard let credential = pendingCapturedCredential else { return true }
+        let js = """
+        (function(){
+          function visible(el){
+            if (!el || el.disabled) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var s = getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden';
+          }
+          var inputs = document.querySelectorAll('input');
+          for (var i = 0; i < inputs.length; i++) {
+            if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) {
+              return 'login';
+            }
+          }
+          var text = (document.body && document.body.innerText) || '';
+          var markers = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          for (var j = 0; j < markers.length; j++) {
+            if (text.indexOf(markers[j]) >= 0) return 'inside';
+          }
+          return location.href.toLowerCase().indexOf('login') >= 0 ? 'login' : 'inside';
+        })()
+        """
+        let result = await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(js) { value, _ in
+                continuation.resume(returning: value as? String)
+            }
+        }
+        guard result == "inside", pendingCapturedCredential != nil else { return false }
+        pendingCapturedCredential = nil
+        credentialSaveWatchTask?.cancel()
+        credentialSaveWatchTask = nil
+        let isFirstSave = CredentialStore.load() == nil
+        if CredentialStore.save(credential) {
+            savedUsername = credential.username
+            autoLoginClickCount = 0
+            showToast(isFirstSave ? "账号已保存，下次自动登录" : "已更新保存的账号密码")
+        } else {
+            showToast("账号保存失败，请在账号页检查")
+        }
+        return true
+    }
+
+    func clearSavedCredential() {
+        CredentialStore.delete()
+        savedUsername = nil
+        pendingCapturedCredential = nil
+        credentialSaveWatchTask?.cancel()
+        credentialSaveWatchTask = nil
+        lastAutoLoginAttemptAt = nil
+        autoLoginClickCount = 0
+        showToast("已清除保存的账号密码")
+    }
+
+    /// 登录页出现后多次重试检测：页面加载完成、SPA 延迟渲染、
+    /// 从后台回来都走这里，避免只检测一次错过登录框。
+    func scheduleAutoFillRetries() {
+        autoFillRetryTask?.cancel()
+        autoFillRetryTask = Task { [weak self] in
+            for delay in [0.0, 0.8, 1.2, 2.0, 3.0, 4.0] {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                if Task.isCancelled { return }
+                guard let self else { return }
+                self.autoFillCredential()
+            }
+        }
+    }
+
+    /// 自动填入账号密码；自动登录开时填入后自动点登录按钮。
+    /// 护栏：有未填验证码只填不点并提示；检测可多次重试，但真正
+    /// 点击登录间隔至少 8 秒、本次启动最多 3 次（防密码失效反复
+    /// 提交锁账号）；框里是手动输入的其它账号时不覆盖不点。
+    func autoFillCredential() {
+        guard autoFillEnabled, let credential = CredentialStore.load() else { return }
+        let now = Date()
+        let mayAutoLogin = autoLoginEnabled && !autoLoginAttemptInFlight
+            && autoLoginClickCount < 3
+            && (lastAutoLoginAttemptAt.map { now.timeIntervalSince($0) >= 8 } ?? true)
+        if mayAutoLogin { autoLoginAttemptInFlight = true }
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: [credential.username, credential.password, mayAutoLogin]),
+              let json = String(data: data, encoding: .utf8) else {
+            autoLoginAttemptInFlight = false
+            return
+        }
+        let js = """
+        (function(){
+          var vals = \(json);
+          function docs(root, out){
+            out.push(root);
+            try {
+              var frames = root.querySelectorAll('iframe');
+              for (var i = 0; i < frames.length; i++) {
+                try { if (frames[i].contentDocument) docs(frames[i].contentDocument, out); } catch(e) {}
+              }
+            } catch(e) {}
+            return out;
+          }
+          function visible(el){
+            if (!el || el.disabled) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var s = el.ownerDocument.defaultView.getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden';
+          }
+          function setVal(el, v){
+            var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            if (setter && setter.set) { setter.set.call(el, v); } else { el.value = v; }
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+            el.dispatchEvent(new Event('change', {bubbles:true}));
+          }
+          function captchaField(inputs, user, pw){
+            for (var i = 0; i < inputs.length; i++) {
+              var el = inputs[i];
+              if (el === user || el === pw || !visible(el) || el.readOnly) continue;
+              var t = (el.type || 'text').toLowerCase();
+              if (['text','tel','number',''].indexOf(t) < 0) continue;
+              var hint = ((el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')
+                + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.title || '')).toLowerCase();
+              try {
+                if (el.labels && el.labels.length) hint += ' ' + (el.labels[0].textContent || '');
+              } catch(e) {}
+              if (hint.indexOf('验证码') >= 0 || hint.indexOf('校验码') >= 0
+                  || hint.indexOf('captcha') >= 0) return el;
+            }
+            return null;
+          }
+          function loginButton(doc){
+            var els = doc.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button], div, span');
+            var contains = null;
+            for (var i = 0; i < els.length; i++) {
+              var el = els[i];
+              if (!visible(el)) continue;
+              if ((el.getAttribute('aria-disabled') || '') === 'true') continue;
+              if (((el.className || '') + '').indexOf('disabled') >= 0) continue;
+              var text = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '')
+                .split(' ').join('').split('\\t').join('').split('\\n').join('').toLowerCase();
+              if (['登录','登陆','立即登录','signin','login'].indexOf(text) >= 0) {
+                if (!contains || el.getBoundingClientRect().width * el.getBoundingClientRect().height
+                    < contains.getBoundingClientRect().width * contains.getBoundingClientRect().height) contains = el;
+                continue;
+              }
+              if (!contains && (text.indexOf('登录') >= 0 || text.indexOf('登陆') >= 0
+                  || text.indexOf('signin') >= 0)) contains = el;
+            }
+            return contains;
+          }
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            var inputs = all[d].querySelectorAll('input');
+            var pw = null, pwIndex = -1;
+            for (var i = 0; i < inputs.length; i++) {
+              if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i]) && !inputs[i].readOnly) { pw = inputs[i]; pwIndex = i; break; }
+            }
+            if (!pw) continue;
+            var user = null;
+            for (var j = 0; j < pwIndex; j++) {
+              var t = (inputs[j].type || 'text').toLowerCase();
+              if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
+            }
+            if (!user) continue;
+            // 框里已有手动输入的其它账号密码：不覆盖、不自动点。
+            if (pw.value && (pw.value !== vals[1]
+                || (user.value && user.value.trim() !== vals[0]))) return 'manual';
+            if (!user.value) setVal(user, vals[0]);
+            if (!pw.value) setVal(pw, vals[1]);
+            if (!vals[2]) return 'filled';
+            var captcha = captchaField(inputs, user, pw);
+            if (captcha && !captcha.value) return 'captcha';
+            var nowMs = Date.now();
+            if (window.__vwmsAutoLoginAt && nowMs - window.__vwmsAutoLoginAt < 8000) return 'throttled';
+            var btn = loginButton(all[d]);
+            if (btn) {
+              window.__vwmsAutoLoginAt = nowMs;
+              setTimeout(function(){
+                try {
+                  var r = btn.getBoundingClientRect();
+                  var x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click']
+                    .forEach(function(type){
+                      var ev = null;
+                      try {
+                        if (type.indexOf('touch') === 0 && window.TouchEvent) {
+                          var touch = null;
+                          try { touch = new window.Touch({identifier:1, target:btn, clientX:x, clientY:y}); } catch(e) {}
+                          var touches = touch ? [touch] : [];
+                          ev = new window.TouchEvent(type, {bubbles:true, cancelable:true,
+                            touches:(type === 'touchend' ? [] : touches),
+                            targetTouches:(type === 'touchend' ? [] : touches),
+                            changedTouches:touches});
+                        } else if (window.MouseEvent) {
+                          ev = new window.MouseEvent(type, {bubbles:true, cancelable:true,
+                            clientX:x, clientY:y, button:0, buttons:1, view:window});
+                        }
+                      } catch(e) { ev = null; }
+                      if (!ev) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); }
+                      try { btn.dispatchEvent(ev); } catch(e) {}
+                    });
+                } catch(e) { try { btn.click(); } catch(e2) {} }
+              }, 350);
+              return 'clicked';
+            }
+            if (pw.form) {
+              window.__vwmsAutoLoginAt = nowMs;
+              setTimeout(function(){
+                try {
+                  if (pw.form.requestSubmit) { pw.form.requestSubmit(); } else { pw.form.submit(); }
+                } catch(e) {}
+              }, 350);
+              return 'submitted';
+            }
+            return 'nobutton';
+          }
+          return 'nofield';
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { return }
+            if mayAutoLogin { self.autoLoginAttemptInFlight = false }
+            switch result as? String {
+            case "clicked", "submitted":
+                self.lastAutoLoginAttemptAt = Date()
+                self.autoLoginClickCount += 1
+            case "captcha":
+                let now = Date()
+                if self.lastCaptchaToastAt.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
+                    self.lastCaptchaToastAt = now
+                    self.showToast("请输入验证码后点登录")
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func syncState() {
+        isLoading = webView.isLoading
+        canGoBack = webView.canGoBack
+    }
+}
+
+// MARK: - 导航策略
+
+extension VWMSWebViewModel: WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        loadError = nil
+        syncState()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        loadError = nil
+        syncState()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        syncState()
+        pushVinTapScanSetting()
+        scheduleAutoFillRetries()
+        checkPendingCredentialSave()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleFail(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleFail(error)
+    }
+
+    private func handleFail(_ error: Error) {
+        syncState()
+        let ns = error as NSError
+        // -999 是被新导航取消的正常情况，不报错。
+        if ns.code == NSURLErrorCancelled { return }
+        if webView.url == nil || !webView.isLoading {
+            loadError = "页面加载失败（\(ns.localizedDescription)），检查网络后点刷新重试。"
+        }
+    }
+
+    /// 返回 true 表示已处理，调用方 cancel。
+    /// 桥接 scheme（jsbridge 等）和 javascript 静默拦截不弹窗；
+    /// tel/mailto/sms 只认用户点击；用户点出的站外链接先确认；
+    /// 自动跳转/表单提交的 https 放行（登录统一认证跳转不能拦）。
+    private func handleSpecialNavigation(_ url: URL, isMainFrame: Bool,
+                                         navigationType: WKNavigationType) -> Bool {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "about" || scheme == "blob" || scheme == "data" {
+            return false
+        }
+        if scheme == "javascript" || scheme.hasSuffix("bridge") {
+            return true
+        }
+        if ["tel", "mailto", "sms"].contains(scheme) {
+            if navigationType == .linkActivated {
+                UIApplication.shared.open(url)
+            }
+            return true
+        }
+        if scheme == "http" || scheme == "https" {
+            let host = (url.host ?? "").lowercased()
+            let ownSite = host == "saicmotor.com" || host.hasSuffix(".saicmotor.com")
+            if !ownSite && isMainFrame && navigationType == .linkActivated {
+                pendingExternalURL = url
+                return true
+            }
+            return false
+        }
+        // 未知 scheme（跳其它 App）：用户点出来的先确认，自动触发的静默拦下。
+        if navigationType == .linkActivated {
+            pendingExternalURL = url
+        }
+        return true
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        if handleSpecialNavigation(url, isMainFrame: isMainFrame,
+                                   navigationType: navigationAction.navigationType) {
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.targetFrame == nil {
+            webView.load(URLRequest(url: url))
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let url = navigationAction.request.url else { return nil }
+        if handleSpecialNavigation(url, isMainFrame: true,
+                                   navigationType: navigationAction.navigationType) {
+            return nil
+        }
+        if url.scheme == "http" || url.scheme == "https" {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+
+    // 网页自己调相机（系统内扫描）时，只给上汽域名授权。
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        let host = origin.host.lowercased()
+        if host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") {
+            decisionHandler(.grant)
+        } else {
+            decisionHandler(.deny)
+        }
+    }
+
+    // 网页 JS 弹窗：用系统弹窗呈现，不然网页确认框点了没反应。
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        presentAlert(title: nil, message: message, actions: [
+            UIAlertAction(title: "好", style: .default) { _ in completionHandler() }
+        ])
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        presentAlert(title: nil, message: message, actions: [
+            UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) },
+            UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) }
+        ])
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        present(alert)
+    }
+
+    private func presentAlert(title: String?, message: String, actions: [UIAlertAction]) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        actions.forEach { alert.addAction($0) }
+        present(alert)
+    }
+
+    private func present(_ alert: UIAlertController) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              var top = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            return
+        }
+        while let presented = top.presentedViewController { top = presented }
+        top.present(alert, animated: true)
+    }
+}
+
+
+extension VWMSWebViewModel: WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        // 只接收上汽域名页面发来的消息，防止其它页面套取/写入凭据。
+        let host = message.frameInfo.securityOrigin.host.lowercased()
+        guard host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") else { return }
+        guard let body = message.body as? [String: Any],
+              let type = body["type"] as? String else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if type == "route",
+               let child = body["child"] as? String,
+               let url = body["url"] as? String {
+                self.rememberRoute(child: child, url: url)
+            } else if type == "vinTapScan" {
+                self.handleVinTapScanRequest()
+            } else if type == "homeRoute",
+                      let url = body["url"] as? String {
+                self.rememberHomeRoute(url: url)
+            } else if type == "inside" {
+                self.autoLoginClickCount = 0
+                self.lastAutoLoginAttemptAt = nil
+                self.checkPendingCredentialSave()
+            } else if type == "loginReady" {
+                self.autoFillCredential()
+            } else if type == "credential",
+                      let username = body["username"] as? String,
+                      let password = body["password"] as? String,
+                      !username.isEmpty, !password.isEmpty {
+                self.handleCapturedCredential(SavedCredential(username: username, password: password))
+            }
+        }
+    }
+}
+
+struct WebViewContainer: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+// MARK: - 原生扫码
+
+final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate,
+    AVCaptureVideoDataOutputSampleBufferDelegate {
+    var onScan: ((String, String) -> Void)?
+    var onCancel: (() -> Void)?
+
+    private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "vwms.scanner.session")
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var device: AVCaptureDevice?
+    private var delivered = false
+    /// OCR 兜底：玻璃后标签反光/倾斜时条码读不出，识别画面中
+    /// 17 位 VIN 文本。节流约 0.5 秒一帧。准确性把关（Ws 强调
+    /// 不能有错）：必须校验位通过且连续两帧识别一致才接受，
+    /// 单帧/校验不过一律不填入、继续扫，宁可多扫不能填错车。
+    /// 条码/二维码识别优先（硬件解码先到先返回）。
+    private let ocrQueue = DispatchQueue(label: "vwms.scanner.ocr")
+    private var lastOCRAt = Date.distantPast
+    private var lastOCRCandidate: String?
+    /// 识别优先级：二维码 > 条形码 > OCR 文字（Ws 原话）。
+    /// 条形码先到时暂存并等约 0.8 秒窗口，窗口内二维码出现
+    /// 以二维码为准，超时才接受条形码，避免卡住。
+    private var pendingBarcode: String?
+    private var barcodeWaitTask: Task<Void, Never>?
+    private var scannerOpenedAt = Date.distantPast
+    private let focusBox = UIView()
+    private let cancelButton = UIButton(type: .system)
+    private let torchButton = UIButton(type: .system)
+    private let hintLabel = UILabel()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        setupControls()
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapToFocus(_:)))
+        view.addGestureRecognizer(tap)
+        checkPermission()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 每次打开扫码页重置防重复标记，避免 VC 被复用时第二次扫码不返回。
+        delivered = false
+        lastOCRCandidate = nil
+        lastOCRAt = .distantPast
+        pendingBarcode = nil
+        barcodeWaitTask?.cancel()
+        barcodeWaitTask = nil
+        scannerOpenedAt = Date()
+        sessionQueue.async { [session] in
+            if !session.inputs.isEmpty && !session.isRunning {
+                session.startRunning()
+            }
+        }
+        view.bringSubviewToFront(cancelButton)
+        view.bringSubviewToFront(torchButton)
+        view.bringSubviewToFront(hintLabel)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
+        setTorch(on: false)
+    }
+
+    private func setupControls() {
+        let cancel = cancelButton
+        cancel.setTitle("✕ 关闭", for: .normal)
+        cancel.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
+        cancel.setTitleColor(.white, for: .normal)
+        cancel.backgroundColor = UIColor.systemRed.withAlphaComponent(0.85)
+        cancel.layer.cornerRadius = 24
+        cancel.accessibilityLabel = "关闭扫码"
+        cancel.translatesAutoresizingMaskIntoConstraints = false
+        cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+        view.addSubview(cancel)
+
+        torchButton.setTitle("手电筒", for: .normal)
+        torchButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
+        torchButton.setTitleColor(.white, for: .normal)
+        torchButton.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        torchButton.layer.cornerRadius = 20
+        torchButton.translatesAutoresizingMaskIntoConstraints = false
+        torchButton.addTarget(self, action: #selector(torchTapped), for: .touchUpInside)
+        view.addSubview(torchButton)
+
+        hintLabel.text = "对准车架号条码/二维码/VIN文字，点画面可对焦"
+        hintLabel.textColor = .white
+        hintLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        hintLabel.textAlignment = .center
+        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        hintLabel.layer.cornerRadius = 14
+        hintLabel.clipsToBounds = true
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hintLabel)
+
+        let frameView = UIView()
+        frameView.layer.borderColor = UIColor.systemGreen.cgColor
+        frameView.layer.borderWidth = 2.5
+        frameView.layer.cornerRadius = 16
+        frameView.isUserInteractionEnabled = false
+        frameView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(frameView)
+
+        NSLayoutConstraint.activate([
+            cancel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            cancel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            cancel.widthAnchor.constraint(equalToConstant: 104),
+            cancel.heightAnchor.constraint(equalToConstant: 48),
+            torchButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            torchButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            torchButton.widthAnchor.constraint(equalToConstant: 96),
+            torchButton.heightAnchor.constraint(equalToConstant: 40),
+            frameView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            frameView.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -30),
+            frameView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.86),
+            frameView.heightAnchor.constraint(equalToConstant: 210),
+            hintLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            hintLabel.topAnchor.constraint(equalTo: frameView.bottomAnchor, constant: 18),
+            hintLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.92),
+            hintLabel.heightAnchor.constraint(equalToConstant: 36)
+        ])
+    }
+
+    private func checkPermission() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.configureSession()
+                    } else {
+                        self?.showDenied()
+                    }
+                }
+            }
+        default:
+            showDenied()
+        }
+    }
+
+    private func showDenied() {
+        hintLabel.text = "相机权限未打开：设置 → 上汽仓储 → 相机"
+    }
+
+    private func configureSession() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(for: .video)
+            guard let device,
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  self.session.canAddInput(input) else {
+                DispatchQueue.main.async { self.hintLabel.text = "相机打开失败，返回重试" }
+                return
+            }
+            self.device = device
+            self.session.beginConfiguration()
+            self.session.sessionPreset = .high
+            self.session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            if self.session.canAddOutput(output) {
+                self.session.addOutput(output)
+                output.setMetadataObjectsDelegate(self, queue: .main)
+                // AVFoundation 支持的全部码制（与设备可用类型取交集）：
+                // 无计划移位等页面的标签可能是 Code39Mod43 等少见码制，
+                // 漏一种就扫不到、卡在扫码页。扫到任意码立即返回，
+                // 不做码制/VIN 校验过滤。
+                let wanted: [AVMetadataObject.ObjectType] = [
+                    .qr, .ean13, .ean8, .code128, .code39, .code39Mod43,
+                    .code93, .upce, .pdf417, .aztec, .dataMatrix,
+                    .itf14, .interleaved2of5
+                ]
+                output.metadataObjectTypes = wanted.filter { output.availableMetadataObjectTypes.contains($0) }
+            }
+            // 视频帧输出给 OCR 兜底（与条码识别并行，谁先认出谁返回）。
+            let videoOutput = AVCaptureVideoDataOutput()
+            videoOutput.alwaysDiscardsLateVideoFrames = true
+            videoOutput.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ]
+            if self.session.canAddOutput(videoOutput) {
+                self.session.addOutput(videoOutput)
+                videoOutput.setSampleBufferDelegate(self, queue: self.ocrQueue)
+            }
+            self.session.commitConfiguration()
+
+            // 连续自动对焦/曝光，贴近标签也能快速对上。
+            if (try? device.lockForConfiguration()) != nil {
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.isSubjectAreaChangeMonitoringEnabled = true
+                device.unlockForConfiguration()
+            }
+
+            DispatchQueue.main.async {
+                let layer = AVCaptureVideoPreviewLayer(session: self.session)
+                layer.videoGravity = .resizeAspectFill
+                layer.frame = self.view.bounds
+                if let connection = layer.connection, connection.isVideoRotationAngleSupported(90) {
+                    connection.videoRotationAngle = 90
+                }
+                self.view.layer.insertSublayer(layer, at: 0)
+                self.previewLayer = layer
+                // 关闭/手电筒/提示始终在预览层之上，卡住也能手动退出。
+                for sub in self.view.subviews { self.view.bringSubviewToFront(sub) }
+            }
+            self.session.startRunning()
+        }
+    }
+
+    func metadataOutput(_ output: AVCaptureMetadataOutput,
+                        didOutput metadataObjects: [AVMetadataObject],
+                        from connection: AVCaptureConnection) {
+        var barcode: String?
+        for object in metadataObjects {
+            guard let readable = object as? AVMetadataMachineReadableCodeObject,
+                  let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { continue }
+            // 同帧多码先取二维码，立即返回。
+            if readable.type == .qr {
+                barcodeWaitTask?.cancel()
+                barcodeWaitTask = nil
+                pendingBarcode = nil
+                deliver(value, method: "二维码")
+                return
+            }
+            if barcode == nil { barcode = value }
+        }
+        // 只有条形码：暂存并等约 0.8 秒看二维码能否识别，
+        // 超时才接受条形码结果。
+        guard let barcode, pendingBarcode == nil, !delivered else { return }
+        pendingBarcode = barcode
+        barcodeWaitTask?.cancel()
+        barcodeWaitTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            if Task.isCancelled { return }
+            guard let self, let pending = self.pendingBarcode else { return }
+            self.pendingBarcode = nil
+            self.deliver(pending, method: "条码")
+        }
+    }
+
+    /// 条码/OCR 谁先认出谁返回，只返回一次。
+    private func deliver(_ value: String, method: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.delivered else { return }
+            self.delivered = true
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            self.sessionQueue.async { [session = self.session] in
+                if session.isRunning { session.stopRunning() }
+            }
+            self.onScan?(value, method)
+        }
+    }
+
+    // MARK: OCR 兜底（Vision 识别 VIN 文本）
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        let now = Date()
+        // OCR 最后兜底：开扫后先给二维码/条形码约 0.8 秒优先窗口。
+        guard now.timeIntervalSince(scannerOpenedAt) >= 0.8,
+              now.timeIntervalSince(lastOCRAt) >= 0.5,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastOCRAt = now
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        // 后置摄像头竖屏画面：缓冲为横向，.right 转正后识别。
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
+                                            orientation: .right, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let observations = request.results else { return }
+        var candidates: [String] = []
+        for observation in observations {
+            for candidate in observation.topCandidates(3) {
+                candidates.append(contentsOf: Self.vinCandidates(in: candidate.string))
+            }
+        }
+        // 只保留校验位通过的候选；校验不过的直接丢弃、继续扫。
+        let validCandidates = candidates.filter(Self.vinCheckDigitValid)
+        guard let valid = validCandidates.first else {
+            lastOCRCandidate = nil
+            return
+        }
+        // 连续两帧识别一致才接受：单帧即使校验通过也不填入，
+        // 填后 6 位前再核对一次校验位。
+        if valid == lastOCRCandidate, Self.vinCheckDigitValid(valid), valid.count == 17 {
+            // 已有暂存条形码时不抢先，条形码优先于 OCR。
+            if pendingBarcode == nil { deliver(valid, method: "OCR") }
+            return
+        }
+        lastOCRCandidate = valid
+    }
+
+    /// 从 OCR 文本里提取 17 位 VIN 候选（[A-HJ-NPR-Z0-9]{17}，
+    /// 不含 I/O/Q）；长串里滑动取窗，标签上 VIN 常与其它文字连读。
+    static func vinCandidates(in text: String) -> [String] {
+        let cleaned = text.uppercased().filter { $0.isLetter || $0.isNumber }
+        let chars = Array(cleaned)
+        guard chars.count >= 17 else { return [] }
+        let allowed = Set("ABCDEFGHJKLMNPRSTUVWXYZ0123456789")
+        var results: [String] = []
+        for start in 0...(chars.count - 17) {
+            let window = Array(chars[start..<(start + 17)])
+            if window.allSatisfy({ allowed.contains($0) }) {
+                let vin = String(window)
+                if !results.contains(vin) { results.append(vin) }
+            }
+        }
+        return results
+    }
+
+    /// VIN 第 9 位校验位验证（权重法）。
+    static func vinCheckDigitValid(_ vin: String) -> Bool {
+        let transliteration: [Character: Int] = [
+            "A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8,
+            "J": 1, "K": 2, "L": 3, "M": 4, "N": 5, "P": 7, "R": 9,
+            "S": 2, "T": 3, "U": 4, "V": 5, "W": 6, "X": 7, "Y": 8, "Z": 9
+        ]
+        let weights = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2]
+        let chars = Array(vin)
+        guard chars.count == 17 else { return false }
+        var sum = 0
+        for (index, ch) in chars.enumerated() {
+            let value = ch.isNumber ? ch.wholeNumberValue : transliteration[ch]
+            guard let value else { return false }
+            sum += value * weights[index]
+        }
+        let remainder = sum % 11
+        let expected: Character = remainder == 10 ? "X" : Character(String(remainder))
+        return chars[8] == expected
+    }
+
+    // MARK: 点按对焦
+
+    @objc private func tapToFocus(_ gesture: UITapGestureRecognizer) {
+        let point = gesture.location(in: view)
+        // 点在按钮上时不抢对焦。
+        if cancelButton.frame.contains(point) || torchButton.frame.contains(point) { return }
+        showFocusBox(at: point)
+        guard let device, let previewLayer else { return }
+        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+        sessionQueue.async {
+            guard (try? device.lockForConfiguration()) != nil else { return }
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = devicePoint
+            }
+            if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = devicePoint
+            }
+            if device.isExposureModeSupported(.autoExpose) {
+                device.exposureMode = .autoExpose
+            }
+            device.unlockForConfiguration()
+        }
+    }
+
+    private func showFocusBox(at point: CGPoint) {
+        focusBox.layer.borderColor = UIColor.systemYellow.cgColor
+        focusBox.layer.borderWidth = 1.5
+        focusBox.backgroundColor = .clear
+        focusBox.isUserInteractionEnabled = false
+        focusBox.frame = CGRect(x: point.x - 36, y: point.y - 36, width: 72, height: 72)
+        if focusBox.superview == nil { view.addSubview(focusBox) }
+        view.bringSubviewToFront(focusBox)
+        focusBox.alpha = 1
+        focusBox.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
+        UIView.animate(withDuration: 0.25, animations: {
+            self.focusBox.transform = .identity
+        }) { _ in
+            UIView.animate(withDuration: 0.4, delay: 0.5, animations: {
+                self.focusBox.alpha = 0
+            })
+        }
+    }
+
+    @objc private func cancelTapped() {
+        delivered = true
+        pendingBarcode = nil
+        barcodeWaitTask?.cancel()
+        barcodeWaitTask = nil
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
+        onCancel?()
+    }
+
+    @objc private func torchTapped() {
+        guard let device, device.hasTorch else { return }
+        let turnOn = device.torchMode != .on
+        setTorch(on: turnOn)
+        torchButton.setTitle(turnOn ? "关手电筒" : "手电筒", for: .normal)
+    }
+
+    private func setTorch(on: Bool) {
+        guard let device, device.hasTorch,
+              (try? device.lockForConfiguration()) != nil else { return }
+        device.torchMode = on ? .on : .off
+        device.unlockForConfiguration()
+    }
+}
+
+struct ScannerView: UIViewControllerRepresentable {
+    var onScan: (String, String) -> Void
+    var onCancel: () -> Void
+
+    func makeUIViewController(context: Context) -> ScannerViewController {
+        let vc = ScannerViewController()
+        vc.onScan = onScan
+        vc.onCancel = onCancel
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {}
+}
+
+// MARK: - 主界面
+
+struct VWMSContentView: View {
+    @StateObject private var model = VWMSWebViewModel()
+    @State private var showingScanner = false
+    @State private var showingAccount = false
+    @State private var showingQuick = false
+    @State private var showingRecords = false
+    @State private var confirmingClearRecords = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            ZStack(alignment: .bottomTrailing) {
+                WebViewContainer(webView: model.webView)
+                if let error = model.loadError {
+                    errorOverlay(error)
+                }
+                scanButton
+            }
+        }
+        .overlay(alignment: .top) {
+            if model.isLoading {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let toast = model.toast {
+                Text(toast)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .padding(.bottom, 96)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: model.toast)
+        .fullScreenCover(isPresented: $showingScanner) {
+            ScannerView(
+                onScan: { value, method in
+                    showingScanner = false
+                    model.scanCompleted()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        model.fillScannedValue(value, method: method)
+                    }
+                },
+                onCancel: {
+                    showingScanner = false
+                    model.scanCancelled()
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .onAppear {
+            model.onRequestScan = { showingScanner = true }
+        }
+        .sheet(isPresented: $showingAccount) {
+            accountSheet
+        }
+        .sheet(isPresented: $showingQuick) {
+            quickSheet
+        }
+        .sheet(isPresented: $showingRecords) {
+            recordsSheet
+        }
+        .alert("打开外部链接？",
+               isPresented: Binding(
+                   get: { model.pendingExternalURL != nil },
+                   set: { if !$0 { model.pendingExternalURL = nil } }
+               )) {
+            Button("取消", role: .cancel) { model.pendingExternalURL = nil }
+            Button("打开") {
+                if let url = model.pendingExternalURL {
+                    if url.scheme == "http" || url.scheme == "https" {
+                        model.webView.load(URLRequest(url: url))
+                    } else {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                model.pendingExternalURL = nil
+            }
+        } message: {
+            Text(model.pendingExternalURL?.absoluteString ?? "")
+        }
+    }
+
+
+    /// 常用直达：一级模块 → 二级子项（按 Ws 截图的菜单结构）。
+    private static let quickShortcuts: [(parent: String, child: String, icon: String)] = [
+        ("入库管理", "入库扫描", "tray.and.arrow.down.fill"),
+        ("入库管理", "入库检查", "checkmark.shield.fill"),
+        ("下线管理", "下线扫描", "barcode.viewfinder"),
+        ("下线管理", "下线驳运", "arrow.2.squarepath"),
+        ("入库管理", "入库驳运", "arrow.right.to.line.compact"),
+        ("库内管理", "无计划移位（驳运）", "arrow.3.trianglepath")
+    ]
+
+    private var quickSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Self.quickShortcuts, id: \.child) { item in
+                        Button {
+                            // 立即关面板并开始跳转，不等关闭动画。
+                            showingQuick = false
+                            model.quickNavigate(parent: item.parent, child: item.child)
+                        } label: {
+                            HStack {
+                                Label(item.child, systemImage: item.icon)
+                                    .font(.body.weight(.medium))
+                                Spacer()
+                                if model.rememberedRoutes[item.child] != nil {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                        }
+                        .disabled(model.isQuickNavigating)
+                    }
+                } footer: {
+                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住，已记住 \(Self.quickShortcuts.filter { model.rememberedRoutes[$0.child] != nil }.count) 个）。扫码填入后自动点「确认」。")
+                }
+            }
+            .navigationTitle("快捷")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingQuick = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var recordsSheet: some View {
+        NavigationStack {
+            List {
+                if model.scanRecords.isEmpty {
+                    Text("还没有扫码记录。扫码成功后自动保存在本机。")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.scanRecords) { record in
+                    Button {
+                        UIPasteboard.general.string = record.vin
+                        model.showToast("已复制 \(record.vin)")
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(record.vin)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("后6位 \(record.last6) · \(record.page) · \(record.method)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text(record.date.formatted(date: .abbreviated, time: .standard))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .onDelete { offsets in
+                    model.scanRecords.remove(atOffsets: offsets)
+                    model.saveScanRecords()
+                }
+            }
+            .navigationTitle("扫码记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !model.scanRecords.isEmpty {
+                        ShareLink(item: model.scanRecordsExportText) {
+                            Label("导出", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack {
+                        if !model.scanRecords.isEmpty {
+                            Button("清空", role: .destructive) {
+                                confirmingClearRecords = true
+                            }
+                        }
+                        Button("完成") { showingRecords = false }
+                    }
+                }
+            }
+            .confirmationDialog("清空全部扫码记录？", isPresented: $confirmingClearRecords,
+                                titleVisibility: .visible) {
+                Button("清空", role: .destructive) { model.clearScanRecords() }
+                Button("取消", role: .cancel) {}
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var accountSheet: some View {
+        NavigationStack {
+            Form {
+                Section("已保存账号") {
+                    if let username = model.savedUsername {
+                        LabeledContent("账号", value: username)
+                        Text("密码已加密保存在本机钥匙串，不显示明文。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("还没有保存账号。手动登录成功后会自动保存，下次打开自动登录。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Toggle("自动填充账号密码", isOn: $model.autoFillEnabled)
+                    Toggle("自动登录", isOn: $model.autoLoginEnabled)
+                        .disabled(!model.autoFillEnabled)
+                    Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
+                    Toggle("扫描后自动进驳运", isOn: $model.offlineScanToTransferEnabled)
+                } footer: {
+                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运并填入后 6 位、自动点确认。")
+                }
+                if model.savedUsername != nil {
+                    Section {
+                        Button("清除已保存账号密码", role: .destructive) {
+                            model.clearSavedCredential()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingAccount = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 4) {
+            Button {
+                model.goBack()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .frame(width: 40, height: 40)
+            }
+            .disabled(!model.canGoBack)
+            .opacity(model.canGoBack ? 1 : 0.3)
+
+            Button {
+                model.reload()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .frame(width: 40, height: 40)
+            }
+
+            Text("上汽仓储")
+                .font(.headline)
+                .lineLimit(1)
+                .padding(.leading, 2)
+
+            Spacer()
+
+            Button {
+                showingQuick = true
+            } label: {
+                Label("快捷", systemImage: "bolt.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+            }
+            .disabled(model.isQuickNavigating)
+
+            Button {
+                showingRecords = true
+            } label: {
+                Label("记录", systemImage: "list.bullet.rectangle")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+            }
+
+            Button {
+                showingAccount = true
+            } label: {
+                Label("账号", systemImage: "person.crop.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+            }
+
+            Button {
+                startScan()
+            } label: {
+                Label("扫码", systemImage: "barcode.viewfinder")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+            }
+        }
+        .padding(.horizontal, 6)
+        .background(Color(.systemBackground))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private var scanButton: some View {
+        Button {
+            startScan()
+        } label: {
+            Label("扫码", systemImage: "barcode.viewfinder")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22)
+                .frame(height: 54)
+                .background(Color.blue, in: Capsule())
+                .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+        }
+        .padding(.trailing, 18)
+        .padding(.bottom, 26)
+    }
+
+    private func startScan() {
+        model.markFocusedInput()
+        showingScanner = true
+    }
+
+    private func errorOverlay(_ error: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+            Text(error)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+            Button("重新加载") { model.reload() }
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+}
