@@ -2311,6 +2311,9 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     private var barcodeWaitTask: Task<Void, Never>?
     private var scannerOpenedAt = Date.distantPast
     private let focusBox = UIView()
+    /// 扫描框外磨砂玻璃：框内清晰、框外模糊（Ws 要求），不挡点按对焦。
+    private let glassView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let scanFrameView = UIView()
     private let cancelButton = UIButton(type: .system)
     private let torchButton = UIButton(type: .system)
     private let hintLabel = UILabel()
@@ -2339,6 +2342,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                 session.startRunning()
             }
         }
+        view.bringSubviewToFront(glassView)
+        view.bringSubviewToFront(scanFrameView)
         view.bringSubviewToFront(cancelButton)
         view.bringSubviewToFront(torchButton)
         view.bringSubviewToFront(hintLabel)
@@ -2347,6 +2352,18 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        glassView.frame = view.bounds
+        // 磨砂玻璃挖掉扫描框：偶奇填充，框内通透清晰。
+        let hole = scanFrameView.frame
+        if hole.width > 2, hole.height > 2 {
+            let path = UIBezierPath(rect: view.bounds)
+            path.append(UIBezierPath(roundedRect: hole, cornerRadius: 16))
+            path.usesEvenOddFillRule = true
+            let mask = CAShapeLayer()
+            mask.path = path.cgPath
+            mask.fillRule = .evenOdd
+            glassView.layer.mask = mask
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -2358,6 +2375,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     }
 
     private func setupControls() {
+        glassView.isUserInteractionEnabled = false
+        view.addSubview(glassView)
         let cancel = cancelButton
         cancel.setTitle("✕ 关闭", for: .normal)
         cancel.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
@@ -2388,7 +2407,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(hintLabel)
 
-        let frameView = UIView()
+        let frameView = scanFrameView
         frameView.layer.borderColor = UIColor.systemGreen.cgColor
         frameView.layer.borderWidth = 2.5
         frameView.layer.cornerRadius = 16
