@@ -146,23 +146,6 @@ struct ScannerContentView: View {
             // 顶部按钮栏
             VStack {
                 HStack(spacing: 8) {
-                    // 主页：与今日已扫并排，不重叠
-                    Button(action: { onHome() }) {
-                        HStack(spacing: 2) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("主页")
-                                .font(.system(size: 13, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .fixedSize()
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .frame(height: 36)
-                        .background(Color.black.opacity(0.4))
-                        .clipShape(Capsule())
-                    }
-                    .accessibilityLabel("返回主页")
                     // 今日计数：点开看今日数据
                     Button(action: {
                         showTodaySummary = true
@@ -207,7 +190,7 @@ struct ScannerContentView: View {
                             .clipShape(Circle())
                     }
                 }
-                .padding(.top, topInset + 8)
+                .padding(.top, max(topInset - 6, 44))
                 .padding(.horizontal, 12)
                 Spacer()
             }
