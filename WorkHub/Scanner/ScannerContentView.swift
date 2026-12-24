@@ -14,6 +14,8 @@ import Combine
 import AVFoundation
 
 struct ScannerContentView: View {
+    var onHome: () -> Void = {}
+    var topInset: CGFloat = 54
     /// 启动画面是否还在显示：期间不做任何识别
     @StateObject private var settings = SettingsManager.shared
     @ObservedObject private var historyManager = HistoryManager.shared
@@ -143,8 +145,25 @@ struct ScannerContentView: View {
 
             // 顶部按钮栏
             VStack {
-                HStack {
-                    // 今日计数：左上角，点开看今日数据
+                HStack(spacing: 8) {
+                    // 主页：与今日已扫并排，不重叠
+                    Button(action: { onHome() }) {
+                        HStack(spacing: 2) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("主页")
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize()
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .background(Color.black.opacity(0.4))
+                        .clipShape(Capsule())
+                    }
+                    .accessibilityLabel("返回主页")
+                    // 今日计数：点开看今日数据
                     Button(action: {
                         showTodaySummary = true
                     }) {
@@ -160,8 +179,6 @@ struct ScannerContentView: View {
                         .background(Color.black.opacity(0.4))
                         .clipShape(Capsule())
                     }
-                    .padding(.top, 12)
-                    .padding(.leading, 16)
                     Spacer()
                     // 闪光灯开关（和手机相机一样）：点一下循环 自动 → 开 → 关
                     Button(action: {
@@ -179,8 +196,6 @@ struct ScannerContentView: View {
                         .background(Color.black.opacity(0.4))
                         .clipShape(Capsule())
                     }
-                    .padding(.top, 12)
-                    .padding(.trailing, 8)
                     Button(action: {
                         showSettings = true
                     }) {
@@ -191,9 +206,9 @@ struct ScannerContentView: View {
                             .background(Color.black.opacity(0.4))
                             .clipShape(Circle())
                     }
-                    .padding(.top, 12)
-                    .padding(.trailing, 16)
                 }
+                .padding(.top, topInset + 8)
+                .padding(.horizontal, 12)
                 Spacer()
             }
 
