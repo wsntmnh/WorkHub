@@ -1118,6 +1118,9 @@ struct YuDiaoBiaoContentView: View {
             .frame(height: 36)
             .background(Color.white)
             .overlay(alignment: .bottom) { Divider() }
+            // 主页窄条不受显示/隐藏切换影响：隐藏模式下网页负上移
+            // 不能盖住它（1.2.2 点隐藏后主页按钮被网页顶栏盖掉）。
+            .zIndex(2)
             if model.barsVisible {
                 titleBar
             }
@@ -1179,6 +1182,9 @@ struct YuDiaoBiaoContentView: View {
                     .padding(.horizontal, 24)
                 }
             }
+            // 裁掉隐藏模式下网页负上移溢出到主页窄条的部分，
+            // 保证主页按钮常显可点，隐藏逻辑本身不变。
+            .clipped()
             if model.barsVisible {
                 bottomToolbar
             }
