@@ -742,6 +742,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         }
         let js = """
           var v = \(json)[0];
+          if (window.__vwmsVinTapSuppress) window.__vwmsVinTapSuppress(8000);
           function docs(root, out){
             out.push(root);
             try {
@@ -907,6 +908,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 if case .success(let resultValue) = result,
                    let text = resultValue as? String {
                     code = text
+                }
+                // 填入完成后续抑制窗口：页面响应后自动聚焦 VIN 框
+                // （准备下一辆）不重开扫码，真实点按不受影响。
+                if code == "confirmed" || code == "filled" {
+                    self.webView.evaluateJavaScript(
+                        "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000);",
+                        completionHandler: nil)
                 }
                 switch code {
                 case "confirmed":
@@ -1350,6 +1358,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           var awaiting = false;
           var awaitingTimer = null;
           var lastPointerAt = 0;
+          var suppressUntil = 0;
           function setAwaiting(){
             awaiting = true;
             if (awaitingTimer) clearTimeout(awaitingTimer);
@@ -1363,6 +1372,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           window.__vwmsVinTapSkipNext = function(){ skipNext = true; clearAwaiting(); };
           window.__vwmsVinTapReset = function(){ clearAwaiting(); };
+          // 填入抑制窗口：扫码填入后程序 focus/页面自动聚焦/合成点击
+          // 不得误判为用户点 VIN 框而重开扫码（循环）。真实点按不受影响。
+          window.__vwmsVinTapSuppress = function(ms){
+            suppressUntil = Date.now() + (ms || 5000);
+            clearAwaiting();
+          };
           function vinHintText(node){
             if (!node || !node.getAttribute) return '';
             var t = '';
@@ -1444,6 +1459,17 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
+            // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
+            // 不是用户点按，永不触发扫码。
+            if (e && !e.isTrusted) return false;
+            // 抑制窗口内的 focusin 是填入时 target.focus() 或页面
+            // 自动聚焦触发的：失焦防键盘弹出，不重开扫码。
+            // 真实用户点按（isTrusted 指针事件）不走这里，随时可扫。
+            if (!e && Date.now() < suppressUntil) {
+              var fel = findVinInput(target, null, null);
+              if (fel) { try { fel.blur(); } catch(err) {} return true; }
+              return false;
+            }
             var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
             var now = Date.now();
@@ -1495,12 +1521,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         onRequestScan?()
     }
 
-    /// 扫码成功：清等待标记，下次点 VIN 框继续扫码。
+    /// 扫码成功：清等待标记并开抑制窗口，填入的程序 focus/确认点击
+    /// 不重开扫码；真实点 VIN 框仍可立即扫下一辆。
     func scanCompleted() {
         vinTapScanActive = false
         lastVinTapScanAt = nil
         webView.evaluateJavaScript(
-            "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
+            "window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
             completionHandler: nil)
     }
 
