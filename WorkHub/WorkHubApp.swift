@@ -95,10 +95,10 @@ struct WorkHubRootView: View {
     @State private var suppressTapUntil = Date.distantPast
 
     private let apps: [HubApp] = [
-        HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
-        HubApp(id: 1, title: "车架号扫码", subtitle: "扫码识别 · 方向台账", icon: "barcode.viewfinder", color: .blue),
+        HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
+        HubApp(id: 1, title: "车架号扫码", subtitle: "扫描拍照", icon: "barcode.viewfinder", color: .blue),
         HubApp(id: 2, title: "荣威预调表", subtitle: "腾讯文档预调表", icon: "tablecells.fill", color: .orange),
-        HubApp(id: 3, title: "鸿讯物流", subtitle: "扫码填全部车架号", icon: "truck.box.fill", color: .indigo),
+        HubApp(id: 3, title: "鸿讯物流", subtitle: "尚界出入库", icon: "truck.box.fill", color: .indigo),
     ]
 
     var body: some View {
