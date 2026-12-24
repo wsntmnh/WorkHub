@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 仓储工作台：主页三个软件选择，独立进入。
 /// 上汽仓储 / 车架号扫码 / 荣威预调表，各自独立状态常驻，
@@ -40,7 +41,7 @@ struct WorkHubRootView: View {
 
             if activeApp != nil {
                 // 三个软件都全屏显示，不加白色标题栏；
-                // 只在左上角悬浮半透明「‹ 主页」小按钮，不占内容高度。
+                // 只在左上角悬浮无背景「‹ 主页」文字按钮，不占内容高度。
                 ZStack(alignment: .topLeading) {
                     ZStack {
                         if visited.contains(0) {
@@ -66,19 +67,36 @@ struct WorkHubRootView: View {
 
                     homeButton
                 }
-                .background(Color(.systemBackground))
+                .background(Color.white)
                 .transition(.move(edge: .trailing))
             }
         }
+        .background(Color.white)
+        // 主页/仓储/预调表强制浅色白底，不闪黑；扫码页保持原样。
+        .preferredColorScheme(activeApp == 1 ? nil : .light)
         .animation(.easeInOut(duration: 0.25), value: activeApp)
         .gesture(edgeBackGesture)
+        .onAppear { applyWindowStyle() }
         .onChange(of: activeApp) { _, newValue in
+            applyWindowStyle()
             // index -1 表示在主页，扫码相机据此停/启
             NotificationCenter.default.post(
                 name: Notification.Name("WorkHub.tabChanged"),
                 object: nil,
                 userInfo: ["index": newValue ?? -1]
             )
+        }
+    }
+
+    /// 窗口级外观：非扫码页强制浅色，进入立即生效不闪黑。
+    private func applyWindowStyle() {
+        let style: UIUserInterfaceStyle = activeApp == 1 ? .unspecified : .light
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+                if activeApp != 1 { window.backgroundColor = .white }
+            }
         }
     }
 
@@ -122,7 +140,7 @@ struct WorkHubRootView: View {
                                 .foregroundStyle(.tertiary)
                         }
                         .padding(18)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                        .background(Color(red: 0.95, green: 0.96, blue: 0.97), in: RoundedRectangle(cornerRadius: 20))
                     }
                     .buttonStyle(.plain)
                 }
@@ -132,12 +150,13 @@ struct WorkHubRootView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        .background(Color.white)
+        .preferredColorScheme(.light)
     }
 
     // MARK: - 悬浮主页按钮（返回主页）
 
-    /// 半透明小胶囊，悬浮在左上角（状态栏下方一点），不占内容、不挡各软件自身按钮。
+    /// 无背景文字按钮，悬浮在左上角（状态栏下方一点），不占内容、不挡各软件自身按钮。
     private var homeButton: some View {
         Button {
             activeApp = nil
@@ -148,11 +167,13 @@ struct WorkHubRootView: View {
                 Text("主页")
                     .font(.system(size: 13, weight: .semibold))
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
+            // 不要背景底色，只要文字；轻微阴影保证扫码画面上看得清。
+            .foregroundStyle(Color.teal)
+            .shadow(color: .white.opacity(0.9), radius: 3)
+            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+            .padding(.horizontal, 6)
             .frame(height: 30)
-            .background(Color.black.opacity(0.4), in: Capsule())
-            .contentShape(Capsule())
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .padding(.leading, 12)
