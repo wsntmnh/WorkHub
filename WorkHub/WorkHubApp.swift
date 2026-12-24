@@ -156,7 +156,7 @@ struct WorkHubRootView: View {
 
     // MARK: - 悬浮主页按钮（返回主页）
 
-    /// 无背景文字按钮，悬浮在左上角（状态栏下方一点），不占内容、不挡各软件自身按钮。
+    /// 无背景文字按钮，悬浮在左上角状态栏下方可点区域，不占内容、不挡各软件自身按钮。
     private var homeButton: some View {
         Button {
             activeApp = nil
@@ -171,14 +171,15 @@ struct WorkHubRootView: View {
             .foregroundStyle(Color.teal)
             .shadow(color: .white.opacity(0.9), radius: 3)
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-            .padding(.horizontal, 6)
-            .frame(height: 30)
+            .padding(.horizontal, 8)
+            // 点击热区至少 44pt 高，状态栏下方可点区域（不进状态栏，
+            // 之前贴在时间位置点不到）。
+            .frame(minWidth: 64, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.leading, 12)
-        .padding(.top, 24)
-        .ignoresSafeArea(edges: .top)
+        .padding(.leading, 4)
+        .padding(.top, 2)
         .accessibilityLabel("返回主页")
     }
 
