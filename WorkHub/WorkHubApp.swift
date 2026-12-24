@@ -250,14 +250,6 @@ struct WorkHubRootView: View {
         }
     }
 
-    private var orderedApps: [HubApp] {
-        let ids = homeOrder.split(separator: ",").compactMap { Int($0) }
-        let valid = ids.filter { id in apps.contains { $0.id == id } }
-        let missing = apps.map(\.id).filter { !valid.contains($0) }
-        return (valid + missing).compactMap { id in apps.first { $0.id == id } }
-    }
-
-    // MARK: - 主页
 
     private var homeView: some View {
         VStack(spacing: 0) {
