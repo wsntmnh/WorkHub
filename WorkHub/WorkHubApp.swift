@@ -22,7 +22,7 @@ private struct HubApp: Identifiable {
 }
 
 struct WorkHubRootView: View {
-    /// nil = 主页；0 上汽仓储 / 1 车架号扫码 / 2 荣威预调表
+    /// nil = 主页；0 上汽仓储 / 1 车架号扫码 / 2 荣威预调表 / 3 鸿讯物流
     @State private var activeApp: Int? = nil
     @State private var visited: Set<Int> = []
 
@@ -30,6 +30,7 @@ struct WorkHubRootView: View {
         HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
         HubApp(id: 1, title: "车架号扫码", subtitle: "扫码识别 · 方向台账", icon: "barcode.viewfinder", color: .blue),
         HubApp(id: 2, title: "荣威预调表", subtitle: "腾讯文档预调表", icon: "tablecells.fill", color: .orange),
+        HubApp(id: 3, title: "鸿讯物流", subtitle: "扫码填全部车架号", icon: "truck.box.fill", color: .indigo),
     ]
 
     var body: some View {
@@ -61,6 +62,12 @@ struct WorkHubRootView: View {
                                 .opacity(activeApp == 2 ? 1 : 0)
                                 .allowsHitTesting(activeApp == 2)
                                 .accessibilityHidden(activeApp != 2)
+                        }
+                        if visited.contains(3) {
+                            HongXunContentView()
+                                .opacity(activeApp == 3 ? 1 : 0)
+                                .allowsHitTesting(activeApp == 3)
+                                .accessibilityHidden(activeApp != 3)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
