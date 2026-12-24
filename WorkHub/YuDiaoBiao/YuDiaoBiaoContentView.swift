@@ -545,6 +545,11 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         config.userContentController.addUserScript(
             WKUserScript(source: chromeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         webView = WKWebView(frame: .zero, configuration: config)
+        // 强制浅色：合并版里扫码模块是深色界面，trait 传过来会让
+        // 腾讯文档网页切深色模式（表格黑底白字）。预调表永远浅色。
+        webView.overrideUserInterfaceStyle = .light
+        webView.backgroundColor = .white
+        webView.scrollView.backgroundColor = .white
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -564,10 +569,34 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(keyboardWillHide),
             name: UIResponder.keyboardWillHideNotification, object: nil)
+        // 从主页再进入预调表时重绘一次（不整页 reload、不丢登录）：
+        // 常驻 WebView 被透明隐藏再显示后，腾讯文档画布可能停在
+        // 黑底状态，强制浅色 + 布局 + resize 事件让它重画。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(hubTabChanged(_:)),
+            name: Notification.Name("WorkHub.tabChanged"), object: nil)
         // 登录框是点出来的，不会触发页面加载完成，所以轮询查登录状态。
         qrPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.checkLoginState()
         }
+    }
+
+    @objc private func hubTabChanged(_ note: Notification) {
+        guard (note.userInfo?["index"] as? Int) == 2 else { return }
+        refreshAppearance()
+    }
+
+    /// 再进入时强制浅色并触发重绘，不 reload 页面。
+    func refreshAppearance() {
+        webView.overrideUserInterfaceStyle = .light
+        webView.setNeedsLayout()
+        webView.layoutIfNeeded()
+        webView.scrollView.setNeedsLayout()
+        webView.scrollView.layoutIfNeeded()
+        webView.evaluateJavaScript(
+            "try{document.documentElement.style.colorScheme='light';" +
+            "window.dispatchEvent(new Event('resize'));}catch(e){}",
+            completionHandler: nil)
     }
 
     @objc private func keyboardWillShow() {
@@ -970,8 +999,15 @@ extension YuDiaoBiaoWebViewModel: WKNavigationDelegate, WKUIDelegate {
 struct DocWebView: UIViewRepresentable {
     @ObservedObject var model: YuDiaoBiaoWebViewModel
 
-    func makeUIView(context: Context) -> WKWebView { model.webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func makeUIView(context: Context) -> WKWebView {
+        model.webView.overrideUserInterfaceStyle = .light
+        return model.webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if uiView.overrideUserInterfaceStyle != .light {
+            uiView.overrideUserInterfaceStyle = .light
+        }
+    }
 }
 
 /// 常用字：反复要填的字（比如人名）。上面输入框里打字点“新建”
@@ -1155,6 +1191,8 @@ struct YuDiaoBiaoContentView: View {
         .sheet(isPresented: $model.showSettings) {
             YuDiaoBiaoSettingsView(model: model)
         }
+        // 预调表永远浅色，避免合并版深色 trait 让腾讯文档切深色模式。
+        .preferredColorScheme(.light)
     }
 
     private var titleBar: some View {
