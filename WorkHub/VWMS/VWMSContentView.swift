@@ -2958,7 +2958,8 @@ struct VWMSContentView: View {
                     .frame(height: 36)
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.leading, 66)
+        .padding(.trailing, 6)
         .background(Color(.systemBackground))
         .overlay(alignment: .bottom) { Divider() }
     }
