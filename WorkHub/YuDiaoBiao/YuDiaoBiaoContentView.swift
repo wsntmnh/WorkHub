@@ -1094,33 +1094,6 @@ struct YuDiaoBiaoContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 窄条：只放主页按钮，不压表格内容和房子图标
-            HStack {
-                Button {
-                    onHome()
-                } label: {
-                    HStack(spacing: 2) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("主页")
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .fixedSize()
-                    .foregroundStyle(Color.teal)
-                    .frame(height: 36)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel("返回主页")
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(Color.white)
-            .overlay(alignment: .bottom) { Divider() }
-            // 主页窄条不受显示/隐藏切换影响：隐藏模式下网页负上移
-            // 不能盖住它（1.2.2 点隐藏后主页按钮被网页顶栏盖掉）。
-            .zIndex(2)
             if model.barsVisible {
                 titleBar
             }
@@ -1233,7 +1206,7 @@ struct YuDiaoBiaoContentView: View {
                 .font(.headline)
             Spacer()
         }
-        .frame(height: 44)
+        .frame(height: 36)
         .background(.ultraThinMaterial)
         .overlay(Divider(), alignment: .bottom)
     }
