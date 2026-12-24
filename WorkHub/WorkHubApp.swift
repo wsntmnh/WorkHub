@@ -90,6 +90,8 @@ struct WorkHubRootView: View {
     @AppStorage("workhub.home.order") private var homeOrder = "0,1,2,3"
     /// 排序锁定：锁定后隐藏排序按钮防误触，状态记住。
     @AppStorage("workhub.home.locked") private var homeLocked = false
+    /// 启动画面：蓝紫渐变，短暂显示后淡出进主页
+    @State private var showSplash = true
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -165,13 +167,24 @@ struct WorkHubRootView: View {
             // 常驻保证：四个模块首次进入后视图与 @StateObject 模型
             // 一直留在层级里（只改透明度/位移），主程序不退出时
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
+
+            if showSplash {
+                splashView
+                    .transition(.opacity)
+                    .zIndex(10)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(Color.white)
         .preferredColorScheme(model.activeApp == 1 ? nil : .light)
-        .onAppear { applyWindowStyle(); installEdgePan() }
+        .onAppear {
+            applyWindowStyle(); installEdgePan()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                withAnimation(.easeOut(duration: 0.35)) { showSplash = false }
+            }
+        }
         .onChange(of: model.activeApp) { _, newValue in
             if newValue == nil { model.dismissKeyboard() }
             applyWindowStyle()
@@ -250,6 +263,34 @@ struct WorkHubRootView: View {
         }
     }
 
+
+    /// 启动画面选1蓝紫渐变：渐变底 + 图标 + 仓储工作台 + 荣威·名爵·尚界
+    private var splashView: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.15, green: 0.35, blue: 0.95),
+                                    Color(red: 0.55, green: 0.25, blue: 0.9)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            VStack(spacing: 18) {
+                LazyVGrid(columns: [GridItem(.fixed(44)), GridItem(.fixed(44))], spacing: 12) {
+                    ForEach(["building.2.fill", "barcode.viewfinder", "tablecells.fill", "truck.box.fill"], id: \.self) { icon in
+                        Image(systemName: icon)
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.22), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+                Text("仓储工作台")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(.white)
+                Text("荣威 · 名爵 · 尚界")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+    }
 
     private var homeView: some View {
         VStack(spacing: 0) {
