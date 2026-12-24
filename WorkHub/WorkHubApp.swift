@@ -317,3 +317,49 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { true }
 }
+
+/// 可拖动悬浮扫码按钮：点按扫码，长按/拖动移动位置并记住（下次还在），
+/// 拖动距离超过阈值不误触扫码。位置按模块分别保存。
+struct DraggableScanButton: View {
+    let storageKey: String
+    let action: () -> Void
+    @AppStorage private var savedX: Double
+    @AppStorage private var savedY: Double
+    @State private var dragOffset: CGSize = .zero
+
+    init(storageKey: String, action: @escaping () -> Void) {
+        self.storageKey = storageKey
+        self.action = action
+        _savedX = AppStorage(wrappedValue: 0, "scanButton.\(storageKey).x")
+        _savedY = AppStorage(wrappedValue: 0, "scanButton.\(storageKey).y")
+    }
+
+    var body: some View {
+        Label("扫码", systemImage: "barcode.viewfinder")
+            .font(.headline)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 22)
+            .frame(height: 54)
+            .background(Color.blue, in: Capsule())
+            .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+            .offset(x: savedX + dragOffset.width, y: savedY + dragOffset.height)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        dragOffset = value.translation
+                    }
+                    .onEnded { value in
+                        let distance = hypot(value.translation.width, value.translation.height)
+                        if distance < 8 {
+                            dragOffset = .zero
+                            action()
+                        } else {
+                            // 限制在屏幕内大致范围（默认右下角为原点）
+                            savedX = min(max(savedX + value.translation.width, -320), 0)
+                            savedY = min(max(savedY + value.translation.height, -640), 0)
+                            dragOffset = .zero
+                        }
+                    }
+            )
+    }
+}
