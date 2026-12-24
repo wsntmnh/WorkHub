@@ -2666,6 +2666,7 @@ struct ScannerView: UIViewControllerRepresentable {
 // MARK: - 主界面
 
 struct VWMSContentView: View {
+    var onHome: () -> Void = {}
     @StateObject private var model = VWMSWebViewModel()
     @State private var showingScanner = false
     @State private var showingAccount = false
@@ -2905,12 +2906,29 @@ struct VWMSContentView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
+            Button {
+                onHome()
+            } label: {
+                HStack(spacing: 2) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("主页")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .foregroundStyle(Color.teal)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("返回主页")
+
             Button {
                 model.goBack()
             } label: {
                 Image(systemName: "chevron.left")
-                    .frame(width: 40, height: 40)
+                    .frame(width: 30, height: 44)
             }
             .disabled(!model.canGoBack)
             .opacity(model.canGoBack ? 1 : 0.3)
@@ -2919,55 +2937,75 @@ struct VWMSContentView: View {
                 model.reload()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .frame(width: 40, height: 40)
+                    .frame(width: 30, height: 44)
             }
 
-            Text("上汽仓储")
-                .font(.headline)
-                .lineLimit(1)
-                .padding(.leading, 2)
-
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
                 showingQuick = true
             } label: {
-                Label("快捷", systemImage: "bolt.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .frame(height: 36)
+                HStack(spacing: 3) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("快捷")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
             .disabled(model.isQuickNavigating)
-
             Button {
                 showingRecords = true
             } label: {
-                Label("记录", systemImage: "list.bullet.rectangle")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .frame(height: 36)
+                HStack(spacing: 3) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("记录")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
-
             Button {
                 showingAccount = true
             } label: {
-                Label("账号", systemImage: "person.crop.circle")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .frame(height: 36)
+                HStack(spacing: 3) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("账号")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
-
             Button {
                 startScan()
             } label: {
-                Label("扫码", systemImage: "barcode.viewfinder")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .frame(height: 36)
+                HStack(spacing: 3) {
+                    Image(systemName: "barcode.viewfinder")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("扫码")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
         }
-        .padding(.leading, 66)
-        .padding(.trailing, 6)
+        .padding(.horizontal, 8)
+        .frame(height: 44)
         .background(Color(.systemBackground))
         .overlay(alignment: .bottom) { Divider() }
     }
