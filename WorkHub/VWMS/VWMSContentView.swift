@@ -3021,19 +3021,9 @@ struct VWMSContentView: View {
     }
 
     private var scanButton: some View {
-        Button {
-            startScan()
-        } label: {
-            Label("扫码", systemImage: "barcode.viewfinder")
-                .font(.headline)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 22)
-                .frame(height: 54)
-                .background(Color.blue, in: Capsule())
-                .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-        }
-        .padding(.trailing, 18)
-        .padding(.bottom, 26)
+        DraggableScanButton(storageKey: "vwms") { startScan() }
+            .padding(.trailing, 18)
+            .padding(.bottom, 26)
     }
 
     private func startScan() {
