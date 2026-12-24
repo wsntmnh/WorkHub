@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// 仓储工作台：上汽仓储 / 车架号扫码 / 荣威预调表 三合一。
-/// 三个页签各自独立状态，首次打开后常驻，切换不刷新网页、不丢扫码状态。
+/// 仓储工作台：主页三个软件选择，独立进入。
+/// 上汽仓储 / 车架号扫码 / 荣威预调表，各自独立状态常驻，
+/// 返回主页再进不刷新网页、不丢登录态；扫码相机离开时停、回来恢复。
 @main
 struct WorkHubApp: App {
     var body: some Scene {
@@ -11,64 +12,169 @@ struct WorkHubApp: App {
     }
 }
 
+private struct HubApp: Identifiable {
+    let id: Int
+    let title: String
+    let subtitle: String
+    let icon: String
+    let color: Color
+}
+
 struct WorkHubRootView: View {
-    @State private var selection = 0
-    @State private var visited: Set<Int> = [0]
+    /// nil = 主页；0 上汽仓储 / 1 车架号扫码 / 2 荣威预调表
+    @State private var activeApp: Int? = nil
+    @State private var visited: Set<Int> = []
+
+    private let apps: [HubApp] = [
+        HubApp(id: 0, title: "上汽仓储", subtitle: "入库 · 下线 · 驳运", icon: "building.2.fill", color: .teal),
+        HubApp(id: 1, title: "车架号扫码", subtitle: "扫码识别 · 方向台账", icon: "barcode.viewfinder", color: .blue),
+        HubApp(id: 2, title: "荣威预调表", subtitle: "腾讯文档预调表", icon: "tablecells.fill", color: .orange),
+    ]
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                if visited.contains(0) {
-                    VWMSContentView()
-                        .opacity(selection == 0 ? 1 : 0)
-                        .allowsHitTesting(selection == 0)
-                        .accessibilityHidden(selection != 0)
-                }
-                if visited.contains(1) {
-                    ScannerRootView()
-                        .opacity(selection == 1 ? 1 : 0)
-                        .allowsHitTesting(selection == 1)
-                        .accessibilityHidden(selection != 1)
-                }
-                if visited.contains(2) {
-                    YuDiaoBiaoContentView()
-                        .opacity(selection == 2 ? 1 : 0)
-                        .allowsHitTesting(selection == 2)
-                        .accessibilityHidden(selection != 2)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            homeView
+                .opacity(activeApp == nil ? 1 : 0)
+                .allowsHitTesting(activeApp == nil)
+                .accessibilityHidden(activeApp != nil)
 
-            Divider()
-            HStack(spacing: 0) {
-                tabButton(index: 0, title: "上汽仓储", icon: "building.2")
-                tabButton(index: 1, title: "车架号扫码", icon: "barcode.viewfinder")
-                tabButton(index: 2, title: "荣威预调表", icon: "tablecells")
+            if activeApp != nil {
+                VStack(spacing: 0) {
+                    topBar
+                    ZStack {
+                        if visited.contains(0) {
+                            VWMSContentView()
+                                .opacity(activeApp == 0 ? 1 : 0)
+                                .allowsHitTesting(activeApp == 0)
+                                .accessibilityHidden(activeApp != 0)
+                        }
+                        if visited.contains(1) {
+                            ScannerRootView()
+                                .opacity(activeApp == 1 ? 1 : 0)
+                                .allowsHitTesting(activeApp == 1)
+                                .accessibilityHidden(activeApp != 1)
+                        }
+                        if visited.contains(2) {
+                            YuDiaoBiaoContentView()
+                                .opacity(activeApp == 2 ? 1 : 0)
+                                .allowsHitTesting(activeApp == 2)
+                                .accessibilityHidden(activeApp != 2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .background(Color(.systemBackground))
+                .transition(.move(edge: .trailing))
             }
-            .padding(.top, 6)
-            .padding(.bottom, 2)
-            .background(.bar)
         }
-        .onChange(of: selection) { _, newValue in
-            visited.insert(newValue)
-            NotificationCenter.default.post(name: Notification.Name("WorkHub.tabChanged"), object: nil, userInfo: ["index": newValue])
+        .animation(.easeInOut(duration: 0.25), value: activeApp)
+        .gesture(edgeBackGesture)
+        .onChange(of: activeApp) { _, newValue in
+            // index -1 表示在主页，扫码相机据此停/启
+            NotificationCenter.default.post(
+                name: Notification.Name("WorkHub.tabChanged"),
+                object: nil,
+                userInfo: ["index": newValue ?? -1]
+            )
         }
     }
 
-    private func tabButton(index: Int, title: String, icon: String) -> some View {
-        Button {
-            visited.insert(index)
-            selection = index
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: icon)
-                    .font(.system(size: 20))
-                Text(title)
-                    .font(.system(size: 11))
+    // MARK: - 主页
+
+    private var homeView: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
+            VStack(spacing: 6) {
+                Text("仓储工作台")
+                    .font(.system(size: 30, weight: .bold))
+                Text("选择要进入的软件")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity)
-            .foregroundStyle(selection == index ? Color.accentColor : Color.secondary)
+            .padding(.bottom, 32)
+
+            VStack(spacing: 16) {
+                ForEach(apps) { app in
+                    Button {
+                        visited.insert(app.id)
+                        activeApp = app.id
+                    } label: {
+                        HStack(spacing: 16) {
+                            Image(systemName: app.icon)
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 60, height: 60)
+                                .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 16))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(app.title)
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                Text(app.subtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(18)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 20)
+
+            Spacer()
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+
+    // MARK: - 软件内顶栏（返回主页）
+
+    private var topBar: some View {
+        HStack(spacing: 0) {
+            Button {
+                activeApp = nil
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("主页")
+                        .font(.system(size: 16))
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+
+            Spacer()
+            if let activeApp, let app = apps.first(where: { $0.id == activeApp }) {
+                Text(app.title)
+                    .font(.system(size: 16, weight: .semibold))
+            }
+            Spacer()
+            // 右侧占位与左侧等宽，标题居中
+            Color.clear.frame(width: 72, height: 44)
+        }
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    /// 左边缘右滑返回主页
+    private var edgeBackGesture: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onEnded { value in
+                guard activeApp != nil else { return }
+                if value.startLocation.x < 28,
+                   value.translation.width > 70,
+                   abs(value.translation.height) < 60 {
+                    activeApp = nil
+                }
+            }
     }
 }
