@@ -33,6 +33,8 @@ final class ScanLaunchGate {
 
 /// 根视图：先显示启动页，淡出后交给主界面
 struct ScannerRootView: View {
+    var onHome: () -> Void = {}
+    var topInset: CGFloat = 54
     /// 启动页停留时长
     private let splashHold: Double = 1.15
     /// 淡出时长
@@ -42,7 +44,7 @@ struct ScannerRootView: View {
 
     var body: some View {
         ZStack {
-            ScannerContentView()
+            ScannerContentView(onHome: onHome, topInset: topInset)
 
             if showSplash {
                 LaunchSplashView()
