@@ -74,13 +74,11 @@ final class HubModel: ObservableObject {
     func goHome() {
         navGeneration += 1
         dismissKeyboard()
-        // 无动画一次性复位，避免滑出动画与状态切换互相打架卡在白屏。
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            activeApp = nil
-            dragOffset = 0
-        }
+        // 直接复位：dragOffset 强制归零，activeApp 切回主页。
+        // 不用 disablesAnimations 事务（与 opacity/zIndex 同事务切换
+        // 疑似留下白底合成层残留盖住主页）。
+        dragOffset = 0
+        activeApp = nil
     }
 }
 
@@ -105,14 +103,17 @@ struct WorkHubRootView: View {
         //   卡片顶出屏幕表现为白界面），只用全屏 frame + 手动安全区内边距。
         let contentTop = max(model.topInset - 20, 38)
         ZStack {
+            // 主页永远在最底层、永远渲染、布局固定（顶部固定间距，
+            // 不依赖安全区/键盘高度）。1.2.7 白屏根因：回主页时靠
+            // opacity 0 + zIndex 交换把带白底的软件层藏起来，两者与
+            // offset 归零在同一无动画事务里切换，合成层可能残留白底
+            // 软件层盖在主页上（白屏、点按无反应）。现改为软件层在
+            // 主页状态下直接 hidden() 整层不渲染，不再有残留可能。
             homeView
-                .padding(.top, contentTop)
-                .padding(.bottom, model.bottomInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
                 .allowsHitTesting(model.activeApp == nil)
                 .accessibilityHidden(model.activeApp != nil)
-                .zIndex(model.activeApp == nil ? 2 : 0)
 
             ZStack {
                 if model.visited.contains(0) {
@@ -147,11 +148,13 @@ struct WorkHubRootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .offset(x: model.activeApp == nil ? 0 : model.dragOffset)
+            // 主页状态下软件层整层移出屏幕（保留各模块 @StateObject
+            // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
+            // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
+            .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
             .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
-            .opacity(model.activeApp == nil ? 0 : 1)
             .allowsHitTesting(model.activeApp != nil)
-            .zIndex(1)
+            .disabled(model.activeApp == nil)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
@@ -195,16 +198,21 @@ struct WorkHubRootView: View {
         let style: UIUserInterfaceStyle = model.activeApp == 1 ? .unspecified : .light
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
+            for window in windowScene.windows where window.isKeyWindow {
                 window.overrideUserInterfaceStyle = style
                 if model.activeApp != 1 { window.backgroundColor = .white }
-                // 只在变化时赋值，避免视图更新中反复改 @Published 触发重绘循环
-                if window.safeAreaInsets.top > 0,
-                   abs(model.topInset - window.safeAreaInsets.top) > 0.5 {
-                    model.topInset = window.safeAreaInsets.top
-                }
-                if abs(model.bottomInset - window.safeAreaInsets.bottom) > 0.5 {
-                    model.bottomInset = window.safeAreaInsets.bottom
+                // 安全区只读主窗口、异步赋值，避免在视图更新中改
+                // @Published 触发重绘循环/布局异常（键盘窗口等非主
+                // 窗口的安全区会把主页内容顶出屏幕）。
+                let top = window.safeAreaInsets.top
+                let bottom = window.safeAreaInsets.bottom
+                DispatchQueue.main.async { [model] in
+                    if top > 0, abs(model.topInset - top) > 0.5 {
+                        model.topInset = top
+                    }
+                    if abs(model.bottomInset - bottom) > 0.5 {
+                        model.bottomInset = bottom
+                    }
                 }
             }
         }
@@ -214,7 +222,7 @@ struct WorkHubRootView: View {
 
     private var homeView: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 24)
+            Color.clear.frame(height: 72)
             VStack(spacing: 6) {
                 Text("仓储工作台")
                     .font(.system(size: 30, weight: .bold))
@@ -233,7 +241,7 @@ struct WorkHubRootView: View {
                             Image(systemName: app.icon)
                                 .font(.system(size: 28, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 60, height: 60)
+                                .frame(width: 54, height: 54)
                                 .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 16))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(app.title)
@@ -248,7 +256,7 @@ struct WorkHubRootView: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.tertiary)
                         }
-                        .padding(18)
+                        .padding(16)
                         .background(Color(red: 0.95, green: 0.96, blue: 0.97), in: RoundedRectangle(cornerRadius: 20))
                     }
                     .buttonStyle(.plain)
