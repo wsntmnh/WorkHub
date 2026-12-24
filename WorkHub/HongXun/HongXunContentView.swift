@@ -774,8 +774,19 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
             var vinList = allDocs[d0].querySelectorAll('input, textarea');
             for (var vi = 0; vi < vinList.length; vi++) {
-              var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
-              if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
+              var ph = ((vinList[vi].getAttribute('placeholder') || '') + ' '
+                + (vinList[vi].getAttribute('aria-label') || '')).toUpperCase();
+              var anc = vinList[vi].parentElement, ancVin = false;
+              for (var ad = 0; ad < 6 && anc; ad++) {
+                var aph = ((anc.getAttribute && anc.getAttribute('placeholder')) || '').toUpperCase();
+                var ar = anc.getBoundingClientRect ? anc.getBoundingClientRect() : null;
+                var atxt = (ar && ar.height <= 160)
+                  ? ((anc.innerText || anc.textContent || '') + '').trim() : '';
+                if (aph.indexOf('VIN') >= 0
+                    || (atxt.length <= 80 && atxt.toUpperCase().indexOf('VIN') >= 0)) { ancVin = true; break; }
+                anc = anc.parentElement;
+              }
+              if ((ph.indexOf('VIN') >= 0 || ancVin) && usable(vinList[vi])) { target = vinList[vi]; break; }
             }
           }
           for (var d = 0; d < allDocs.length && !target; d++) {
@@ -1352,11 +1363,36 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           window.__vwmsVinTapSkipNext = function(){ skipNext = true; clearAwaiting(); };
           window.__vwmsVinTapReset = function(){ clearAwaiting(); };
+          function vinHintText(node){
+            if (!node || !node.getAttribute) return '';
+            var t = '';
+            ['placeholder','aria-label','name','id','title','data-placeholder'].forEach(function(a){
+              t += ' ' + (node.getAttribute(a) || '');
+            });
+            return t.toUpperCase();
+          }
           function isVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
-            if (el.disabled || el.readOnly) return false;
-            var ph = (el.getAttribute('placeholder') || '').toUpperCase();
-            return ph.indexOf('VIN') >= 0;
+            if (el.disabled) return false;
+            if (vinHintText(el).indexOf('VIN') >= 0) return true;
+            // uni-app: placeholder 在 uni-input 组件属性或
+            // .uni-input-placeholder 占位 div 上，内层 input 无 placeholder。
+            var cur = el.parentElement;
+            for (var depth = 0; depth < 6 && cur; depth++) {
+              if (vinHintText(cur).indexOf('VIN') >= 0) return true;
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              if (r && r.height > 0 && r.height <= 160) {
+                var phEl = cur.querySelector ? cur.querySelector(
+                  '.uni-input-placeholder, [class*="placeholder"]') : null;
+                var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+                if (phText.toUpperCase().indexOf('VIN') >= 0) return true;
+                var txt = ((cur.innerText || cur.textContent || '') + '').trim();
+                if (txt.length <= 80 && (txt.toUpperCase().indexOf('VIN') >= 0
+                    || txt.indexOf('车架号') >= 0)) return true;
+              }
+              cur = cur.parentElement;
+            }
+            return false;
           }
           // 事件委托挂 document（capture）：不绑单个元素，
           // SPA 重渲染换掉输入框也不失效。点 VIN 输入框本身、
@@ -1366,9 +1402,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
             var cur = target;
-            for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
+            for (var depth = 0; depth < 8 && cur && cur.querySelectorAll; depth++) {
               var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-              if (r && r.height > 0 && r.height <= 100) {
+              if (r && r.height > 0 && r.height <= 160) {
                 var inputs = cur.querySelectorAll('input, textarea');
                 for (var i = 0; i < inputs.length; i++) {
                   if (isVinInput(inputs[i])) return inputs[i];
@@ -1419,6 +1455,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             if (e) { e.preventDefault(); e.stopPropagation(); }
             try { el.blur(); } catch(err) {}
+            try { if (document.activeElement) document.activeElement.blur(); } catch(err) {}
             if (awaiting) return true;
             setAwaiting();
             try {
@@ -1428,8 +1465,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           ['pointerdown', 'touchstart', 'click', 'touchend', 'mouseup'].forEach(function(type){
             document.addEventListener(type, function(e){
-              lastPointerAt = Date.now();
-              handle(e.target, e);
+              if (handle(e.target, e)) lastPointerAt = Date.now();
             }, true);
           });
           document.addEventListener('focusin', function(e){
@@ -2906,7 +2942,8 @@ struct HongXunContentView: View {
                     .frame(height: 36)
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.leading, 66)
+        .padding(.trailing, 6)
         .background(Color(.systemBackground))
         .overlay(alignment: .bottom) { Divider() }
     }
