@@ -86,13 +86,10 @@ final class HubModel: ObservableObject {
 
 struct WorkHubRootView: View {
     @StateObject private var model = HubModel()
-    /// 主页四卡片排序（app id 顺序，逗号分隔），长按拖动调整后记住。
+    /// 主页四卡片排序（app id 顺序，逗号分隔），上移/下移按钮调整后记住。
     @AppStorage("workhub.home.order") private var homeOrder = "0,1,2,3"
-    /// 排序锁定：锁定后不能拖动防误触，状态记住。
+    /// 排序锁定：锁定后隐藏排序按钮防误触，状态记住。
     @AppStorage("workhub.home.locked") private var homeLocked = false
-    @State private var draggingId: Int?
-    @State private var dragTranslation: CGFloat = 0
-    @State private var suppressTapUntil = Date.distantPast
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -231,8 +228,6 @@ struct WorkHubRootView: View {
         }
     }
 
-    // MARK: - 主页排序
-
     private var orderedApps: [HubApp] {
         let ids = homeOrder.split(separator: ",").compactMap { Int($0) }
         let valid = ids.filter { id in apps.contains { $0.id == id } }
@@ -240,45 +235,26 @@ struct WorkHubRootView: View {
         return (valid + missing).compactMap { id in apps.first { $0.id == id } }
     }
 
-    /// 长按拖动排序：长按 0.35 秒后上下拖，越过相邻卡片即交换，
-    /// 顺序实时写入 AppStorage 记住；锁定状态不挂此手势。
-    private func reorderGesture(for app: HubApp) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                guard !homeLocked else { return }
-                switch value {
-                case .first(true):
-                    draggingId = app.id
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                case .second(true, let drag):
-                    guard let drag else { return }
-                    draggingId = app.id
-                    dragTranslation = drag.translation.height
-                    // 卡片高约 86 + 间距 16，拖过一格交换一次
-                    let step: CGFloat = 102
-                    var ids = orderedApps.map(\.id)
-                    guard let from = ids.firstIndex(of: app.id) else { return }
-                    let shift = Int((dragTranslation / step).rounded())
-                    let to = min(max(from + shift, 0), ids.count - 1)
-                    if to != from {
-                        ids.remove(at: from)
-                        ids.insert(app.id, at: to)
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            homeOrder = ids.map(String.init).joined(separator: ",")
-                        }
-                        dragTranslation -= CGFloat(to - from) * step
-                    }
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                draggingId = nil
-                dragTranslation = 0
-                // 拖完松手不误触进入软件
-                suppressTapUntil = Date().addingTimeInterval(0.4)
-            }
+    /// 上移/下移排序：解锁状态下卡片右侧显示按钮，点按交换相邻位置，
+    /// 顺序实时写入 AppStorage 记住；不靠长按拖拽手势（真机拖动无效）。
+    private func move(_ app: HubApp, by delta: Int) {
+        guard !homeLocked else { return }
+        var ids = orderedApps.map(\.id)
+        guard let from = ids.firstIndex(of: app.id) else { return }
+        let to = from + delta
+        guard ids.indices.contains(to) else { return }
+        ids.swapAt(from, to)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            homeOrder = ids.map(String.init).joined(separator: ",")
+        }
+    }
+
+    private var orderedApps: [HubApp] {
+        let ids = homeOrder.split(separator: ",").compactMap { Int($0) }
+        let valid = ids.filter { id in apps.contains { $0.id == id } }
+        let missing = apps.map(\.id).filter { !valid.contains($0) }
+        return (valid + missing).compactMap { id in apps.first { $0.id == id } }
     }
 
     // MARK: - 主页
@@ -315,39 +291,57 @@ struct WorkHubRootView: View {
             .padding(.bottom, 12)
 
             VStack(spacing: 16) {
-                ForEach(orderedApps) { app in
-                    Button {
-                        if Date() >= suppressTapUntil { model.open(app.id) }
-                    } label: {
+                ForEach(Array(orderedApps.enumerated()), id: \.element.id) { index, app in
+                    HStack(spacing: 16) {
+                        Button { model.open(app.id) } label: {
                         HStack(spacing: 16) {
-                            Image(systemName: app.icon)
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 54, height: 54)
-                                .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 16))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(app.title)
-                                    .font(.system(size: 20, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                Text(app.subtitle)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
+                        Image(systemName: app.icon)
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 54, height: 54)
+                            .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 16))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(app.title)
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Text(app.subtitle)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        }
+                        .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if homeLocked {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.tertiary)
+                        } else {
+                            VStack(spacing: 6) {
+                                Button { move(app, by: -1) } label: {
+                                    Image(systemName: "chevron.up")
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundStyle(index == 0 ? Color.secondary.opacity(0.3) : Color.blue)
+                                        .frame(width: 44, height: 30)
+                                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(index == 0)
+                                Button { move(app, by: 1) } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundStyle(index == orderedApps.count - 1 ? Color.secondary.opacity(0.3) : Color.blue)
+                                        .frame(width: 44, height: 30)
+                                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(index == orderedApps.count - 1)
+                            }
                         }
-                        .padding(16)
-                        .background(Color(red: 0.95, green: 0.96, blue: 0.97), in: RoundedRectangle(cornerRadius: 20))
                     }
-                    .buttonStyle(.plain)
-                    .offset(y: draggingId == app.id ? dragTranslation : 0)
-                    .scaleEffect(draggingId == app.id ? 1.03 : 1)
-                    .shadow(color: .black.opacity(draggingId == app.id ? 0.18 : 0),
-                            radius: 10, y: 4)
-                    .zIndex(draggingId == app.id ? 1 : 0)
-                    .gesture(reorderGesture(for: app))
+                    .padding(16)
+                    .background(Color(red: 0.95, green: 0.96, blue: 0.97), in: RoundedRectangle(cornerRadius: 20))
                 }
             }
             .padding(.horizontal, 20)
