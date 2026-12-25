@@ -1366,6 +1366,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           var awaiting = false;
           var awaitingTimer = null;
           var lastPointerAt = 0;
+          var lastAutoFillAt = 0;
+          var lastAutoFillVin = '';
           var suppressUntil = 0;
           var hardSuppressUntil = 0;
           function setAwaiting(){
@@ -1564,7 +1566,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
               var pm2 = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/); var m = window.__vwmsLastVin ? [window.__vwmsLastVin] : pm2;
               if (e) { e.preventDefault(); e.stopPropagation(); }
-              if (inp && m) {
+              if (inp && m && !(m[0] === lastAutoFillVin && Date.now() - lastAutoFillAt < 3000)) {
+                lastAutoFillVin = m[0]; lastAutoFillAt = Date.now();
                 fillInto(inp, m[0]);
               }
               return true;
@@ -1596,7 +1599,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               
               if (fillVin && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
                 e.preventDefault(); e.stopPropagation();
-                fillInto(el, fillVin);
+                // 一次点按会派发 pointerdown/touchstart/click 等多个事件，
+                // 同一 VIN 3 秒内只自动填一次，防反复输入/反复提交
+                if (!(fillVin === lastAutoFillVin && Date.now() - lastAutoFillAt < 3000)) {
+                  lastAutoFillVin = fillVin; lastAutoFillAt = Date.now();
+                  fillInto(el, fillVin);
+                }
                 return true;
               }
               return false;
