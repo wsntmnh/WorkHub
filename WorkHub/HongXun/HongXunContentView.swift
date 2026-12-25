@@ -1482,8 +1482,18 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
             // 不是用户点按，永不触发扫码。
             if (e && !e.isTrusted) return false;
+            // touchstart/touchend 没有 clientX，坐标在 touches 里，
+            // 不取出来左边点按会被误判成红框区激活扫码。
+            var cx = null, cy = null;
+            if (e) {
+              if (typeof e.clientX === 'number') { cx = e.clientX; cy = e.clientY; }
+              else {
+                var tch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+                if (tch) { cx = tch.clientX; cy = tch.clientY; }
+              }
+            }
             if (Date.now() < hardSuppressUntil) {
-              var hel = findVinInput(target, e && e.clientX, e && e.clientY);
+              var hel = findVinInput(target, cx, cy);
               if (hel) {
                 if (e) { e.preventDefault(); e.stopPropagation(); }
                 try { hel.blur(); } catch(err) {}
@@ -1535,12 +1545,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
               return true;
             }
-            var el = findVinInput(target, e && e.clientX, e && e.clientY);
+            var el = findVinInput(target, cx, cy);
             if (!el) return false;
             // 所有界面：点 VIN 输入框本身不扫码，只有右侧扫码图标位置才开扫码。
             if (!e) return false;
             var elRect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            if (elRect && typeof e.clientX === 'number' && e.clientX < window.innerWidth * 0.72) {
+            if (typeof cx !== 'number' || cx < window.innerWidth * 0.72) {
               // 点进输入框：自动输入前面扫描/页面上方的车架号，不开扫码、不弹键盘。
               var pm = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/);
               var fillVin = window.__vwmsLastVin || (pm ? pm[0] : '');
