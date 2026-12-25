@@ -1561,6 +1561,21 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               return true;
             }
             var el = findVinInput(target, cx, cy);
+            // 红框区兜底：右侧图标与输入框不在同一容器、findVinInput
+            // 找不到时，按同水平带内有 VIN 查询框文字直接激活扫码。
+            if (!el && e && typeof cx === 'number' && cx >= window.innerWidth * 0.72
+                && typeof cy === 'number') {
+              var cand = document.querySelectorAll('div, span, uni-input, input');
+              for (var ci = 0; ci < cand.length; ci++) {
+                var ctxt = ((cand[ci].textContent || '') + '').replace(/\s+/g, '');
+                var cph = ((cand[ci].getAttribute && cand[ci].getAttribute('placeholder')) || '');
+                if (ctxt.indexOf('请输入VIN') < 0 && cph.indexOf('VIN') < 0) continue;
+                var cr = cand[ci].getBoundingClientRect();
+                if (cr.height > 0 && cr.height <= 100 && cy >= cr.top - 30 && cy <= cr.bottom + 30) {
+                  el = cand[ci]; break;
+                }
+              }
+            }
             if (!el) return false;
             // 所有界面：点 VIN 输入框本身不扫码，只有右侧扫码图标位置才开扫码。
             if (!e) return false;
@@ -1636,7 +1651,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     func scanCompleted() {
         vinTapScanActive = false
         lastVinTapScanAt = nil
-        vinTapSuppressUntil = Date().addingTimeInterval(4)
+        vinTapSuppressUntil = Date().addingTimeInterval(1)
         webView.evaluateJavaScript(
             "window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
             completionHandler: nil)
