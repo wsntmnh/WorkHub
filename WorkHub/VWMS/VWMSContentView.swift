@@ -781,7 +781,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             var vinList = allDocs[d0].querySelectorAll('input, textarea');
             for (var vi = 0; vi < vinList.length; vi++) {
               var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
-              if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
+              if (ph.indexOf('VIN') >= 0 && (usable(vinList[vi]) || (vinList[vi].readOnly && vinList[vi].getBoundingClientRect().width > 0))) { target = vinList[vi]; break; }
             }
           }
           for (var d = 0; d < allDocs.length && !target; d++) {
@@ -1380,7 +1380,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           };
           function isVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
-            if (el.disabled || el.readOnly) return false;
+            if (el.disabled) return false;
             var ph = (el.getAttribute('placeholder') || '').toUpperCase();
             return ph.indexOf('VIN') >= 0;
           }
@@ -1391,6 +1391,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           // 避免点页面其它区域误触发。
           function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
+            var tc = target;
+            for (var fd = 0; fd < 4 && tc; fd++) {
+              var txt = ((tc.textContent || '') + '').replace(/\\s+/g, '');
+              var fr = tc.getBoundingClientRect ? tc.getBoundingClientRect() : null;
+              if (txt.indexOf('请输入VIN') >= 0 && txt.length <= 20 && fr && fr.height > 0 && fr.height <= 100) return tc;
+              tc = tc.parentElement;
+            }
             var cur = target;
             for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
               var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
