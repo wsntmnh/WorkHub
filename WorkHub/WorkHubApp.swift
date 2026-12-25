@@ -534,6 +534,7 @@ struct DraggableScanButton: View {
     @AppStorage private var savedX: Double
     @AppStorage private var savedY: Double
     @State private var dragOffset: CGSize = .zero
+    @State private var hidden = false
 
     init(storageKey: String, action: @escaping () -> Void) {
         self.storageKey = storageKey
@@ -550,7 +551,8 @@ struct DraggableScanButton: View {
             .frame(height: 54)
             .background(Color.blue, in: Capsule())
             .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-            .offset(x: savedX + dragOffset.width, y: savedY + dragOffset.height)
+            .offset(x: savedX + dragOffset.width + (hidden ? 86 : 0), y: savedY + dragOffset.height)
+            .opacity(hidden ? 0.55 : 1)
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
@@ -560,7 +562,11 @@ struct DraggableScanButton: View {
                         let distance = hypot(value.translation.width, value.translation.height)
                         if distance < 8 {
                             dragOffset = .zero
-                            action()
+                            if hidden { hidden = false } else { action() }
+                        } else if value.translation.width > 60 {
+                            // 向右拖到边缘隐藏，只露一小条，点一下恢复
+                            hidden = true
+                            dragOffset = .zero
                         } else {
                             // 限制在屏幕内大致范围（默认右下角为原点）
                             savedX = min(max(savedX + value.translation.width, -320), 0)
