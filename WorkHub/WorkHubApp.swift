@@ -499,9 +499,7 @@ var body: some View {
     }
     .offset(y: switcherY + switcherDragY)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-}
-
-
+    }
 }
 
 /// 左边缘右滑手势处理：跟手右移露出主页，松手按距离/速度完成或回弹，
