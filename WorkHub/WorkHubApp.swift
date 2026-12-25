@@ -259,6 +259,17 @@ struct WorkHubRootView: View {
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 1))
                 .shadow(color: .black.opacity(0.2), radius: 8, x: -2)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            switcherDragY = value.translation.height
+                            switcherWork?.cancel()
+                        }
+                        .onEnded { value in
+                            switcherY = min(max(switcherY + value.translation.height, -320), 320)
+                            switcherDragY = 0
+                        }
+                )
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
                 Button {
@@ -282,17 +293,6 @@ struct WorkHubRootView: View {
         }
         .offset(y: switcherY + switcherDragY)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-        .gesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { value in
-                    switcherDragY = value.translation.height
-                    switcherWork?.cancel()
-                }
-                .onEnded { value in
-                    switcherY = min(max(switcherY + value.translation.height, -320), 320)
-                    switcherDragY = 0
-                }
-        )
     }
 
     /// 左边缘右滑回主页（唯一返回方式，无主页按钮）：装在窗口上的
