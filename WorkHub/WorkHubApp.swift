@@ -491,7 +491,7 @@ var body: some View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 18, height: 64)
-                    .background(Color.white.opacity(0.85),
+                    .background(Color.blue.gradient,
                                 in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
             }
             .buttonStyle(.plain)
