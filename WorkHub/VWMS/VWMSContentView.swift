@@ -2863,7 +2863,6 @@ struct VWMSContentView: View {
                 if let error = model.loadError {
                     errorOverlay(error)
                 }
-                scanButton
             }
         }
         .background(Color.white)
@@ -2902,6 +2901,9 @@ struct VWMSContentView: View {
                 }
             )
             .ignoresSafeArea()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("WorkHub.requestScan"))) { note in
+            if (note.userInfo?["index"] as? Int) == 0 { startScan() }
         }
         .onAppear {
             model.onRequestScan = { showingScanner = true }
