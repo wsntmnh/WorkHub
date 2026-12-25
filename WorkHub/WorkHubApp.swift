@@ -94,6 +94,8 @@ struct WorkHubRootView: View {
     @State private var showSplash = true
     @State private var switcherExpanded = false
     @State private var switcherWork: DispatchWorkItem?
+    @AppStorage("workhub.switcher.y") private var switcherY: Double = 0
+    @State private var switcherDragY: Double = 0
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -253,7 +255,19 @@ struct WorkHubRootView: View {
                 .buttonStyle(.plain)
             }
         }
+        .offset(y: switcherY + switcherDragY)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { value in
+                    switcherDragY = value.translation.height
+                    switcherWork?.cancel()
+                }
+                .onEnded { value in
+                    switcherY = min(max(switcherY + value.translation.height, -320), 320)
+                    switcherDragY = 0
+                }
+        )
     }
 
     /// 左边缘右滑回主页（唯一返回方式，无主页按钮）：装在窗口上的
