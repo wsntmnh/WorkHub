@@ -1428,6 +1428,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 避免点页面其它区域误触发。
           function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
+            var tc = target;
+            for (var fd = 0; fd < 4 && tc; fd++) {
+              var txt = ((tc.textContent || '') + '').replace(/\\s+/g, '');
+              var fr = tc.getBoundingClientRect ? tc.getBoundingClientRect() : null;
+              if (txt.indexOf('请输入VIN') >= 0 && txt.length <= 20 && fr && fr.height > 0 && fr.height <= 100) return tc;
+              tc = tc.parentElement;
+            }
             var cur = target;
             for (var depth = 0; depth < 8 && cur && cur.querySelectorAll; depth++) {
               var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
