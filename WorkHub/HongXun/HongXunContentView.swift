@@ -1540,7 +1540,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 所有界面：点 VIN 输入框本身不扫码，只有右侧扫码图标位置才开扫码。
             if (!e) return false;
             var elRect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            if (elRect && typeof e.clientX === 'number' && e.clientX < elRect.right - 45) {
+            if (elRect && typeof e.clientX === 'number' && e.clientX < window.innerWidth * 0.72) {
               // 点进输入框：自动输入前面扫描/页面上方的车架号，不开扫码、不弹键盘。
               var pm = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/);
               var fillVin = window.__vwmsLastVin || (pm ? pm[0] : '');
