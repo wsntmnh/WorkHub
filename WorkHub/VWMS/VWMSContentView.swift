@@ -686,7 +686,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             var u = new URL(savedHome);
             if (u.origin === location.origin &&
                 u.pathname === location.pathname && u.search === location.search) {
-              if (u.hash && u.hash !== location.hash) location.hash = u.hash;
+              if (u.hash && u.hash !== location.hash) {
+                // 保留当前 hash 里的登录参数，只换路由路径。
+                var curQ = location.hash.indexOf('?') >= 0 ? location.hash.slice(location.hash.indexOf('?')) : '';
+                var newPath = u.hash.indexOf('?') >= 0 ? u.hash.slice(0, u.hash.indexOf('?')) : u.hash;
+                location.hash = newPath + curQ;
+              }
               var waited = 0;
               while (waited < 1200) {
                 await sleep(60); waited += 60;
@@ -726,7 +731,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 } else if code == "login" {
                     self.scheduleAutoFillRetries()
                 } else {
-                    self.loadHome()
+                    // 不整页 reload 首页：会丢 session 落到登录页。
+                    self.showToast("已完成，停留在当前页")
                 }
             }
         }
@@ -1233,7 +1239,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (u.pathname === location.pathname && u.search === location.search) {
                 // SPA hash 路由：只改 hash，不整页 reload，快得多。
                 hashOnly = true;
-                if (u.hash && u.hash !== location.hash) location.hash = u.hash;
+                if (u.hash && u.hash !== location.hash) {
+                // 保留当前 hash 里的登录参数，只换路由路径。
+                var curQ = location.hash.indexOf('?') >= 0 ? location.hash.slice(location.hash.indexOf('?')) : '';
+                var newPath = u.hash.indexOf('?') >= 0 ? u.hash.slice(0, u.hash.indexOf('?')) : u.hash;
+                location.hash = newPath + curQ;
+              }
               } else if (u.href !== location.href) {
                 location.href = u.href;
               }
