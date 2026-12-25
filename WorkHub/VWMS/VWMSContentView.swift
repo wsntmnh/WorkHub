@@ -1405,7 +1405,19 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (rr && rr.height > 0 && rr.height <= 90) { rowText = rc.innerText || ''; break; }
               rc = rc.parentElement;
             }
-            if (/目的库|库区|库道|库位/.test(rowText)) return null;
+            if (/目的库|库区|库道|库位|请选择/.test(rowText)) return null;
+            // 点按位置不在 VIN 输入框同一水平带内时不触发扫码
+            // （目的库区/库道/库位等下方区域点按曾误开扫码自动填入）
+            if (typeof y === 'number') {
+              var vinEls = document.querySelectorAll('input, textarea');
+              var inBand = false;
+              for (var vi2 = 0; vi2 < vinEls.length; vi2++) {
+                if (!isVinInput(vinEls[vi2])) continue;
+                var vr = vinEls[vi2].getBoundingClientRect();
+                if (y >= vr.top - 30 && y <= vr.bottom + 30) { inBand = true; break; }
+              }
+              if (!inBand) return null;
+            }
             if (isVinInput(target)) return target;
             var cur = target;
             for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
