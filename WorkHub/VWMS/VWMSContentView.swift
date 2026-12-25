@@ -552,10 +552,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                       self.offlineScanToTransferEnabled,
                       snapshot?["title"] == scanTitle,
                       snapshot?["hasSuccess"] == "1",
-                      let signature = snapshot?["signature"],
-                      !signature.isEmpty,
-                      signature != baseline,
-                      value.count < 6 || snapshot?["hasValue"] == "1" else {
+                      snapshot?["hasValue"] == "1" else {
                     continue
                 }
                 // 等本次填入/自动点确认结束；填入失败时监听会被取消。
