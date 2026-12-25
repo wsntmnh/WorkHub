@@ -460,11 +460,7 @@ var body: some View {
             }
             .padding(.vertical, 14)
             .frame(width: 76)
-            .background(Color.white.opacity(0.85), in: RoundedRectangle(cornerRadius: 22))
-            .overlay(RoundedRectangle(cornerRadius: 22)
-                .stroke(LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        lineWidth: 1))
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 22))
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8)
                     .onChanged { value in
@@ -476,6 +472,7 @@ var body: some View {
                         switcherDragY = 0
                     }
             )
+            .offset(y: switcherY + switcherDragY)
             .transition(.move(edge: .trailing).combined(with: .opacity))
         } else {
             Button {
@@ -497,7 +494,6 @@ var body: some View {
             .buttonStyle(.plain)
         }
     }
-    .offset(y: switcherY + switcherDragY)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
     }
 }
