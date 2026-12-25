@@ -93,7 +93,7 @@ struct WorkHubRootView: View {
     /// 启动画面：蓝紫渐变，短暂显示后淡出进主页
     @State private var showSplash = true
     @State private var switcherExpanded = false
-    @State private var switcherTask: Task<Void, Never>?
+    @State private var switcherWork: DispatchWorkItem?
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -194,7 +194,7 @@ struct WorkHubRootView: View {
         }
         .onChange(of: model.activeApp) { _, newValue in
             switcherExpanded = false
-            switcherTask?.cancel()
+            switcherWork?.cancel()
             if newValue == nil { model.dismissKeyboard() }
             applyWindowStyle()
             installEdgePan()
@@ -211,7 +211,7 @@ struct WorkHubRootView: View {
                     ForEach(apps.filter { $0.id != active }) { app in
                         Button {
                             switcherExpanded = false
-                            switcherTask?.cancel()
+                            switcherWork?.cancel()
                             model.open(app.id)
                         } label: {
                             VStack(spacing: 4) {
@@ -236,13 +236,12 @@ struct WorkHubRootView: View {
             } else {
                 Button {
                     withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
-                    switcherTask?.cancel()
-                    switcherTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        if !Task.isCancelled {
-                            withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
-                        }
+                    switcherWork?.cancel()
+                    let work = DispatchWorkItem {
+                        withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
                     }
+                    switcherWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 13, weight: .bold))
