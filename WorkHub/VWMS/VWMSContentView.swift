@@ -1462,11 +1462,18 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           }
           function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
+            // touchstart/touchend 没有 clientX/clientY，坐标在 touches 里；
+            // 不取出来位置判断会失效，下方区域点按误开扫码（与鸿讯同类问题）
+            var ex = e && e.clientX, ey = e && e.clientY;
+            if ((ex === undefined || ey === undefined) && e) {
+              var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+              if (t) { ex = t.clientX; ey = t.clientY; }
+            }
             // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
             // 不是用户点按，永不触发扫码。
             if (e && !e.isTrusted) return false;
             if (Date.now() < hardSuppressUntil) {
-              var hel = findVinInput(target, e && e.clientX, e && e.clientY);
+              var hel = findVinInput(target, ex, ey);
               if (hel) {
                 if (e) { e.preventDefault(); e.stopPropagation(); }
                 try { hel.blur(); } catch(err) {}
@@ -1482,7 +1489,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (fel) { try { fel.blur(); } catch(err) {} return true; }
               return false;
             }
-            var el = findVinInput(target, e && e.clientX, e && e.clientY);
+            var el = findVinInput(target, ex, ey);
             if (!el) return false;
             var now = Date.now();
             if (now < allowUntil) return false;
