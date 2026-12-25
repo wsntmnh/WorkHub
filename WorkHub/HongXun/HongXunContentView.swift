@@ -1479,22 +1479,31 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           function fillInto(inp, v){
             try { inp.focus(); } catch(err) {}
-            var proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-            if (inp._valueTracker) { try { inp._valueTracker.setValue(''); } catch(err) {} }
-            if (setter && setter.set) setter.set.call(inp, v); else inp.value = v;
-            try { inp.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:v})); }
-            catch(err) { inp.dispatchEvent(new Event('input', {bubbles:true})); }
+            // 真实编辑插入：uni-app/Vue 表单模型靠浏览器编辑事件更新，
+            // 直接改 value 只改显示、模型为空，点保存一直转圈。
+            var ok = false;
+            try {
+              inp.select();
+              ok = document.execCommand('insertText', false, v);
+            } catch(err) {}
+            if (!ok || inp.value !== v) {
+              var proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+              var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (inp._valueTracker) { try { inp._valueTracker.setValue(''); } catch(err) {} }
+              if (setter && setter.set) setter.set.call(inp, v); else inp.value = v;
+              try { inp.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:v})); }
+              catch(err) { inp.dispatchEvent(new Event('input', {bubbles:true})); }
+            }
+            // uni-input 组件层事件（detail.value）
+            var cur = inp.parentElement;
+            for (var d = 0; d < 4 && cur; d++) {
+              try { cur.dispatchEvent(new CustomEvent('input', {bubbles:true, detail:{value:v}})); } catch(err) {}
+              try { cur.dispatchEvent(new CustomEvent('change', {bubbles:true, detail:{value:v}})); } catch(err) {}
+              cur = cur.parentElement;
+            }
             inp.dispatchEvent(new Event('change', {bubbles:true}));
-            ['keydown','keypress','keyup'].forEach(function(type){
-              var ev;
-              try { ev = new KeyboardEvent(type, {key:'Enter', code:'Enter', bubbles:true, cancelable:true}); }
-              catch(err) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); ev.key = 'Enter'; }
-              try { Object.defineProperty(ev, 'keyCode', {value:13}); } catch(err) {}
-              try { Object.defineProperty(ev, 'which', {value:13}); } catch(err) {}
-              inp.dispatchEvent(ev);
-            });
             try { inp.blur(); } catch(err) {}
+            try { inp.dispatchEvent(new CustomEvent('blur', {bubbles:true, detail:{value:v}})); } catch(err) {}
           }
           function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
