@@ -1542,7 +1542,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               return false;
             }
             if (labelBand('电检库位') || labelBand('库位')) return false;
-            if (labelBand('扫VIN码')) {
+            if (labelBand('扫VIN码') && !(typeof cx === 'number' && cx >= window.innerWidth * 0.72)) {
               var inp = (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') ? target
                 : (target.querySelector ? target.querySelector('input, textarea') : null);
               if (!inp) {
