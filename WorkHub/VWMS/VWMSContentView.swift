@@ -781,7 +781,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             var vinList = allDocs[d0].querySelectorAll('input, textarea');
             for (var vi = 0; vi < vinList.length; vi++) {
               var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
-              if (ph.indexOf('VIN') >= 0 && (usable(vinList[vi]) || (vinList[vi].readOnly && vinList[vi].getBoundingClientRect().width > 0))) { target = vinList[vi]; break; }
+              if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
             }
           }
           for (var d = 0; d < allDocs.length && !target; d++) {
@@ -1381,7 +1381,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           };
           function isVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
-            if (el.disabled) return false;
+            if (el.disabled || el.readOnly) return false;
             var ph = (el.getAttribute('placeholder') || '').toUpperCase();
             return ph.indexOf('VIN') >= 0;
           }
@@ -1392,13 +1392,6 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           // 避免点页面其它区域误触发。
           function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
-            var tc = target;
-            for (var fd = 0; fd < 4 && tc; fd++) {
-              var txt = ((tc.textContent || '') + '').replace(/\\s+/g, '');
-              var fr = tc.getBoundingClientRect ? tc.getBoundingClientRect() : null;
-              if (txt.indexOf('请输入VIN') >= 0 && txt.length <= 20 && fr && fr.height > 0 && fr.height <= 100) return tc;
-              tc = tc.parentElement;
-            }
             var cur = target;
             for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
               var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
@@ -1462,41 +1455,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (fel) { try { fel.blur(); } catch(err) {} return true; }
               return false;
             }
-            // 按标签同水平带判定行（标签与输入框常不在同一容器内）。
-            function labelBand(word){
-              var tr = target && target.getBoundingClientRect ? target.getBoundingClientRect() : null;
-              if (!tr || tr.height <= 0) return false;
-              var els = document.querySelectorAll('div, span, label, p');
-              for (var li = 0; li < els.length; li++) {
-                var lt = ((els[li].textContent || '') + '').replace(/\\s+/g, '').replace(/^\\*/, '');
-                if (lt !== word) continue;
-                var lr = els[li].getBoundingClientRect();
-                if (lr.height > 0 && Math.abs((lr.top + lr.bottom) / 2 - (tr.top + tr.bottom) / 2) < 40) return true;
-              }
-              return false;
-            }
-            if (labelBand('电检库位') || labelBand('库位')) return false;
             var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
-            // 所有界面：点 VIN 输入框本身不扫码，只有右侧扫码图标位置才开扫码。
-            if (!e) return false;
-            var elRect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            if (elRect && typeof e.clientX === 'number' && e.clientX < elRect.right - 45) {
-              // 点进输入框：自动输入前面扫描/页面上方的车架号，不开扫码、不弹键盘。
-              var pm = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/);
-              var fillVin = window.__vwmsLastVin || (pm ? pm[0] : '');
-              var fillVin = fillVin.slice(-6);
-              if (fillVin && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
-                e.preventDefault(); e.stopPropagation();
-                var fsetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
-                if (fsetter && fsetter.set) fsetter.set.call(el, fillVin); else el.value = fillVin;
-                el.dispatchEvent(new Event('input', {bubbles:true}));
-                el.dispatchEvent(new Event('change', {bubbles:true}));
-                try { el.blur(); } catch(err) {}
-                return true;
-              }
-              return false;
-            }
             var now = Date.now();
             if (now < allowUntil) return false;
             if (skipNext) {
