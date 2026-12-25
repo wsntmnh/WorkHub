@@ -1567,7 +1567,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 && typeof cy === 'number') {
               var cand = document.querySelectorAll('div, span, uni-input, input');
               for (var ci = 0; ci < cand.length; ci++) {
-                var ctxt = ((cand[ci].textContent || '') + '').replace(/\s+/g, '');
+                var ctxt = ((cand[ci].textContent || '') + '').replace(/\\s+/g, '');
                 var cph = ((cand[ci].getAttribute && cand[ci].getAttribute('placeholder')) || '');
                 if (ctxt.indexOf('请输入VIN') < 0 && cph.indexOf('VIN') < 0) continue;
                 var cr = cand[ci].getBoundingClientRect();
