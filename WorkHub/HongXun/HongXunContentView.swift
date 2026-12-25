@@ -3000,7 +3000,6 @@ struct HongXunContentView: View {
                 if let error = model.loadError {
                     errorOverlay(error)
                 }
-                scanButton
             }
         }
         .background(Color.white)
@@ -3039,6 +3038,9 @@ struct HongXunContentView: View {
                 }
             )
             .ignoresSafeArea()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("WorkHub.requestScan"))) { note in
+            if (note.userInfo?["index"] as? Int) == 3 { startScan() }
         }
         .onAppear {
             model.onRequestScan = { showingScanner = true }
