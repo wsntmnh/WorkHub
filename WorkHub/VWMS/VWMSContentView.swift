@@ -864,6 +864,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             var proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
             var setter = Object.getOwnPropertyDescriptor(proto, 'value');
             if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
+            window.__vwmsLastVin = v;
           }
           target.dispatchEvent(new Event('input', {bubbles: true}));
           target.dispatchEvent(new Event('change', {bubbles: true}));
@@ -1480,7 +1481,22 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             // 所有界面：点 VIN 输入框本身不扫码，只有右侧扫码图标位置才开扫码。
             if (!e) return false;
             var elRect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            if (elRect && typeof e.clientX === 'number' && e.clientX < elRect.right - 45) return false;
+            if (elRect && typeof e.clientX === 'number' && e.clientX < elRect.right - 45) {
+              // 点进输入框：自动输入前面扫描/页面上方的车架号，不开扫码、不弹键盘。
+              var pm = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/);
+              var fillVin = window.__vwmsLastVin || (pm ? pm[0] : '');
+              var fillVin = fillVin.slice(-6);
+              if (fillVin && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+                e.preventDefault(); e.stopPropagation();
+                var fsetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+                if (fsetter && fsetter.set) fsetter.set.call(el, fillVin); else el.value = fillVin;
+                el.dispatchEvent(new Event('input', {bubbles:true}));
+                el.dispatchEvent(new Event('change', {bubbles:true}));
+                try { el.blur(); } catch(err) {}
+                return true;
+              }
+              return false;
+            }
             var now = Date.now();
             if (now < allowUntil) return false;
             if (skipNext) {
