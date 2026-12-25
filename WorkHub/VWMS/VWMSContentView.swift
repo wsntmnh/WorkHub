@@ -605,7 +605,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                     self.performFillScannedValue(
                         value, scanToken: scanToken, offlineBaseline: nil,
                         toastLabel: "已自动填入\(transferTitle)") { [weak self] ok in
-                        if ok { self?.returnHomeAfterTransfer(scanToken: scanToken) }
+                        if ok && transferTitle != "入库驳运" { self?.returnHomeAfterTransfer(scanToken: scanToken) }
                     }
                     return
                 }
