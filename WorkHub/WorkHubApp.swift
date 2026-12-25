@@ -258,7 +258,6 @@ struct WorkHubRootView: View {
                     .stroke(LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 1))
-                .shadow(color: .black.opacity(0.2), radius: 8, x: -2)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 8)
                         .onChanged { value in
