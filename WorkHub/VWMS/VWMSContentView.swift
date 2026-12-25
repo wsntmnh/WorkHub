@@ -1461,13 +1461,20 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (fel) { try { fel.blur(); } catch(err) {} return true; }
               return false;
             }
-            // 库位下拉行不拦截、不开扫码，交给网页自己。
-            var rowEl = target, rowText = '';
-            for (var rd = 0; rd < 5 && rowEl; rd++) {
-              rowText = ((rowEl.textContent || '') + '').replace(/\\s+/g, '');
-              if (rowText.indexOf('库位') >= 0 && rowText.length <= 40) return false;
-              rowEl = rowEl.parentElement;
+            // 按标签同水平带判定行（标签与输入框常不在同一容器内）。
+            function labelBand(word){
+              var tr = target && target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+              if (!tr || tr.height <= 0) return false;
+              var els = document.querySelectorAll('div, span, label, p');
+              for (var li = 0; li < els.length; li++) {
+                var lt = ((els[li].textContent || '') + '').replace(/\\s+/g, '').replace(/^\\*/, '');
+                if (lt !== word) continue;
+                var lr = els[li].getBoundingClientRect();
+                if (lr.height > 0 && Math.abs((lr.top + lr.bottom) / 2 - (tr.top + tr.bottom) / 2) < 40) return true;
+              }
+              return false;
             }
+            if (labelBand('电检库位') || labelBand('库位')) return false;
             var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
             var now = Date.now();
