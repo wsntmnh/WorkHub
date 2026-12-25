@@ -1625,21 +1625,6 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               if (handle(e.target, e)) lastPointerAt = Date.now();
             }, true);
           });
-          document.addEventListener('focusin', function(e){
-            // 抑制窗口内自动聚焦先失焦防键盘/重开，不受 lastPointerAt 影响
-            // （合成确认点击也会刷新 lastPointerAt，曾让自动聚焦漏过）。
-            if (Date.now() < suppressUntil) {
-              if (handle(e.target, null)) {
-                try { e.target.blur(); } catch(err) {}
-              }
-              return;
-            }
-            // 指针事件已处理过的聚焦不重复拦截；纯键盘/程序聚焦才走这里。
-            if (Date.now() - lastPointerAt < 800) return;
-            if (handle(e.target, null)) {
-              try { e.target.blur(); } catch(err) {}
-            }
-          }, true);
         })();
         """
     }
