@@ -1566,13 +1566,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
               return false;
             }
-            var now = Date.now();
-            if (now < allowUntil) return false;
-            if (skipNext) {
-              skipNext = false;
-              allowUntil = now + 1200;
-              return false;
-            }
+            // 红框区点按直接开原生扫码，不放行网页慢扫码。
             if (e) { e.preventDefault(); e.stopPropagation(); }
             try { el.blur(); } catch(err) {}
             try { if (document.activeElement) document.activeElement.blur(); } catch(err) {}
