@@ -210,6 +210,27 @@ struct WorkHubRootView: View {
             Spacer()
             if switcherExpanded {
                 VStack(spacing: 14) {
+                    if active == 0 || active == 3 {
+                        Button {
+                            switcherExpanded = false
+                            switcherWork?.cancel()
+                            NotificationCenter.default.post(
+                                name: Notification.Name("WorkHub.requestScan"),
+                                object: nil, userInfo: ["index": active])
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "barcode.viewfinder")
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 46, height: 46)
+                                    .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
+                                Text("扫码")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                     ForEach(apps.filter { $0.id != active }) { app in
                         Button {
                             switcherExpanded = false
