@@ -1477,6 +1477,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (labelBand('电检库位') || labelBand('库位')) return false;
             var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
+            // VIN查询框：点输入框本身不扫码，只有最右侧扫码图标位置才开扫码。
+            var elPh = (el.getAttribute && el.getAttribute('placeholder')) || '';
+            if (elPh.indexOf('查询') >= 0 && e && typeof e.clientX === 'number'
+                && e.clientX < window.innerWidth * 0.85) return false;
             var now = Date.now();
             if (now < allowUntil) return false;
             if (skipNext) {
