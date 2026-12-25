@@ -1498,33 +1498,41 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               if (fel) { try { fel.blur(); } catch(err) {} return true; }
               return false;
             }
-            // 库位下拉行不拦截、不开扫码，交给网页自己。
-            var rowEl = target, rowText = '';
-            for (var rd = 0; rd < 5 && rowEl; rd++) {
-              rowText = ((rowEl.textContent || '') + '').replace(/\\s+/g, '');
-              if (rowText.indexOf('库位') >= 0 && rowText.length <= 40) return false;
-              rowEl = rowEl.parentElement;
-            }
-            // 扫VIN码行：不开扫码，直接把页面上方显示的车架号填进去。
-            var scanRow = target;
-            for (var sd = 0; sd < 5 && scanRow; sd++) {
-              var st = ((scanRow.textContent || '') + '').replace(/\\s+/g, '');
-              if (st.indexOf('扫VIN码') >= 0 && st.length <= 60) {
-                var inp = scanRow.querySelector ? scanRow.querySelector('input, textarea') : null;
-                if (!inp) { var sib = scanRow.parentElement; inp = sib && sib.querySelector ? sib.querySelector('input, textarea') : null; }
-                var m = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/);
-                if (inp && m) {
-                  if (e) { e.preventDefault(); e.stopPropagation(); }
-                  var setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(inp), 'value');
-                  if (setter && setter.set) setter.set.call(inp, m[0]); else inp.value = m[0];
-                  inp.dispatchEvent(new Event('input', {bubbles:true}));
-                  inp.dispatchEvent(new Event('change', {bubbles:true}));
-                  try { inp.blur(); } catch(err) {}
-                  return true;
-                }
-                break;
+            // 按标签同水平带判定行（标签与输入框常不在同一容器内）。
+            function labelBand(word){
+              var tr = target && target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+              if (!tr || tr.height <= 0) return false;
+              var els = document.querySelectorAll('div, span, label, p');
+              for (var li = 0; li < els.length; li++) {
+                var lt = ((els[li].textContent || '') + '').replace(/\\s+/g, '').replace(/^\\*/, '');
+                if (lt !== word) continue;
+                var lr = els[li].getBoundingClientRect();
+                if (lr.height > 0 && Math.abs((lr.top + lr.bottom) / 2 - (tr.top + tr.bottom) / 2) < 40) return true;
               }
-              scanRow = scanRow.parentElement;
+              return false;
+            }
+            if (labelBand('电检库位') || labelBand('库位')) return false;
+            if (labelBand('扫VIN码')) {
+              var inp = (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') ? target
+                : (target.querySelector ? target.querySelector('input, textarea') : null);
+              if (!inp) {
+                var tr2 = target.getBoundingClientRect();
+                var ins = document.querySelectorAll('input, textarea');
+                for (var ii = 0; ii < ins.length; ii++) {
+                  var ir2 = ins[ii].getBoundingClientRect();
+                  if (ir2.height > 0 && Math.abs((ir2.top + ir2.bottom) / 2 - (tr2.top + tr2.bottom) / 2) < 40) { inp = ins[ii]; break; }
+                }
+              }
+              var m = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/);
+              if (e) { e.preventDefault(); e.stopPropagation(); }
+              if (inp && m) {
+                var setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(inp), 'value');
+                if (setter && setter.set) setter.set.call(inp, m[0]); else inp.value = m[0];
+                inp.dispatchEvent(new Event('input', {bubbles:true}));
+                inp.dispatchEvent(new Event('change', {bubbles:true}));
+                try { inp.blur(); } catch(err) {}
+              }
+              return true;
             }
             var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
