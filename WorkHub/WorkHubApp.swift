@@ -245,6 +245,8 @@ struct WorkHubRootView: View {
                                     .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 13))
                                 Text(app.title)
                                     .font(.system(size: 10, weight: .medium))
+                                    .lineLimit(1)
+                                    .fixedSize()
                                     .foregroundStyle(.primary)
                             }
                         }
@@ -252,7 +254,7 @@ struct WorkHubRootView: View {
                     }
                 }
                 .padding(.vertical, 14)
-                .padding(.horizontal, 8)
+                .frame(width: 76)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
                 .overlay(RoundedRectangle(cornerRadius: 22)
                     .stroke(LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
