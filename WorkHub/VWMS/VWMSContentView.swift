@@ -1461,6 +1461,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (fel) { try { fel.blur(); } catch(err) {} return true; }
               return false;
             }
+            // 库位下拉行不拦截、不开扫码，交给网页自己。
+            var rowEl = target, rowText = '';
+            for (var rd = 0; rd < 5 && rowEl; rd++) {
+              rowText = ((rowEl.textContent || '') + '').replace(/\\s+/g, '');
+              if (rowText.indexOf('库位') >= 0 && rowText.length <= 40) return false;
+              rowEl = rowEl.parentElement;
+            }
             var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
             var now = Date.now();
