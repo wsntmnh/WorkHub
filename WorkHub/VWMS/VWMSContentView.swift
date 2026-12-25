@@ -604,9 +604,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                    snapshot?["hasVin"] == "1" {
                     self.performFillScannedValue(
                         value, scanToken: scanToken, offlineBaseline: nil,
-                        toastLabel: "已自动填入\(transferTitle)") { [weak self] ok in
-                        if ok && transferTitle != "入库驳运" { self?.returnHomeAfterTransfer(scanToken: scanToken) }
-                    }
+                        toastLabel: "已自动填入\(transferTitle)", onComplete: nil)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 60_000_000)
