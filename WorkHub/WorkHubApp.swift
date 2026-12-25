@@ -92,6 +92,8 @@ struct WorkHubRootView: View {
     @AppStorage("workhub.home.locked") private var homeLocked = false
     /// 启动画面：蓝紫渐变，短暂显示后淡出进主页
     @State private var showSplash = true
+    @State private var switcherExpanded = false
+    @State private var switcherTask: Task<Void, Never>?
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -168,6 +170,11 @@ struct WorkHubRootView: View {
             // 一直留在层级里（只改透明度/位移），主程序不退出时
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
 
+            if let active = model.activeApp, model.dragOffset == 0 {
+                sideSwitcher(active: active)
+                    .zIndex(9)
+            }
+
             if showSplash {
                 splashView
                     .transition(.opacity)
@@ -186,10 +193,68 @@ struct WorkHubRootView: View {
             }
         }
         .onChange(of: model.activeApp) { _, newValue in
+            switcherExpanded = false
+            switcherTask?.cancel()
             if newValue == nil { model.dismissKeyboard() }
             applyWindowStyle()
             installEdgePan()
         }
+    }
+
+    /// 右侧隐藏切换条：收起时只露小把手，点开显示另外三个软件图标，
+    /// 3 秒无操作自动收起，点图标直接切换（常驻不刷新）。
+    private func sideSwitcher(active: Int) -> some View {
+        HStack {
+            Spacer()
+            if switcherExpanded {
+                VStack(spacing: 14) {
+                    ForEach(apps.filter { $0.id != active }) { app in
+                        Button {
+                            switcherExpanded = false
+                            switcherTask?.cancel()
+                            model.open(app.id)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: app.icon)
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 46, height: 46)
+                                    .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 13))
+                                Text(app.title)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 14)
+                .padding(.horizontal, 8)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: .black.opacity(0.2), radius: 8, x: -2)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                Button {
+                    withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
+                    switcherTask?.cancel()
+                    switcherTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        if !Task.isCancelled {
+                            withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 18, height: 64)
+                        .background(Color.gray.opacity(0.55),
+                                    in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
     }
 
     /// 左边缘右滑回主页（唯一返回方式，无主页按钮）：装在窗口上的
