@@ -1477,6 +1477,25 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return null;
           }
+          function fillInto(inp, v){
+            try { inp.focus(); } catch(err) {}
+            var proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (inp._valueTracker) { try { inp._valueTracker.setValue(''); } catch(err) {} }
+            if (setter && setter.set) setter.set.call(inp, v); else inp.value = v;
+            try { inp.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:v})); }
+            catch(err) { inp.dispatchEvent(new Event('input', {bubbles:true})); }
+            inp.dispatchEvent(new Event('change', {bubbles:true}));
+            ['keydown','keypress','keyup'].forEach(function(type){
+              var ev;
+              try { ev = new KeyboardEvent(type, {key:'Enter', code:'Enter', bubbles:true, cancelable:true}); }
+              catch(err) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); ev.key = 'Enter'; }
+              try { Object.defineProperty(ev, 'keyCode', {value:13}); } catch(err) {}
+              try { Object.defineProperty(ev, 'which', {value:13}); } catch(err) {}
+              inp.dispatchEvent(ev);
+            });
+            try { inp.blur(); } catch(err) {}
+          }
           function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
             // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
@@ -1537,11 +1556,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               var pm2 = ((document.body.innerText || '') + '').match(/[A-HJ-NPR-Z0-9]{17}/); var m = window.__vwmsLastVin ? [window.__vwmsLastVin] : pm2;
               if (e) { e.preventDefault(); e.stopPropagation(); }
               if (inp && m) {
-                var setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(inp), 'value');
-                if (setter && setter.set) setter.set.call(inp, m[0]); else inp.value = m[0];
-                inp.dispatchEvent(new Event('input', {bubbles:true}));
-                inp.dispatchEvent(new Event('change', {bubbles:true}));
-                try { inp.blur(); } catch(err) {}
+                fillInto(inp, m[0]);
               }
               return true;
             }
@@ -1557,11 +1572,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               
               if (fillVin && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
                 e.preventDefault(); e.stopPropagation();
-                var fsetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
-                if (fsetter && fsetter.set) fsetter.set.call(el, fillVin); else el.value = fillVin;
-                el.dispatchEvent(new Event('input', {bubbles:true}));
-                el.dispatchEvent(new Event('change', {bubbles:true}));
-                try { el.blur(); } catch(err) {}
+                fillInto(el, fillVin);
                 return true;
               }
               return false;
