@@ -1397,6 +1397,15 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           // 向上找高度不超过约 100px、内含 VIN 输入框的祖先行，
           // 避免点页面其它区域误触发。
           function findVinInput(target, x, y){
+            // 目的库区/库道/库位区域不自动输入车架号、不开扫码
+            var rowText = '';
+            var rc = target;
+            for (var rd = 0; rd < 4 && rc; rd++) {
+              var rr = rc.getBoundingClientRect ? rc.getBoundingClientRect() : null;
+              if (rr && rr.height > 0 && rr.height <= 90) { rowText = rc.innerText || ''; break; }
+              rc = rc.parentElement;
+            }
+            if (/目的库|库区|库道|库位/.test(rowText)) return null;
             if (isVinInput(target)) return target;
             var cur = target;
             for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
