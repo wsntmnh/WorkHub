@@ -253,7 +253,11 @@ struct WorkHubRootView: View {
                 }
                 .padding(.vertical, 14)
                 .padding(.horizontal, 8)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                .overlay(RoundedRectangle(cornerRadius: 22)
+                    .stroke(LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 1))
                 .shadow(color: .black.opacity(0.2), radius: 8, x: -2)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
@@ -270,7 +274,7 @@ struct WorkHubRootView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 18, height: 64)
-                        .background(Color.gray.opacity(0.55),
+                        .background(.ultraThinMaterial,
                                     in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
                 }
                 .buttonStyle(.plain)
