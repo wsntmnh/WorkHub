@@ -15,7 +15,7 @@ struct WorkHubApp: App {
     }
 }
 
-private struct HubApp: Identifiable {
+struct HubApp: Identifiable {
     let id: Int
     let title: String
     let subtitle: String
@@ -92,10 +92,6 @@ struct WorkHubRootView: View {
     @AppStorage("workhub.home.locked") private var homeLocked = false
     /// 启动画面：蓝紫渐变，短暂显示后淡出进主页
     @State private var showSplash = true
-    @State private var switcherExpanded = false
-    @State private var switcherWork: DispatchWorkItem?
-    @AppStorage("workhub.switcher.y") private var switcherY: Double = 0
-    @State private var switcherDragY: Double = 0
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -173,7 +169,7 @@ struct WorkHubRootView: View {
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
 
             if let active = model.activeApp, model.dragOffset == 0 {
-                sideSwitcher(active: active)
+                SideSwitcherView(active: active, apps: apps, model: model)
                     .zIndex(9)
             }
 
@@ -195,105 +191,10 @@ struct WorkHubRootView: View {
             }
         }
         .onChange(of: model.activeApp) { _, newValue in
-            switcherExpanded = false
-            switcherWork?.cancel()
             if newValue == nil { model.dismissKeyboard() }
             applyWindowStyle()
             installEdgePan()
         }
-    }
-
-    /// 右侧隐藏切换条：收起时只露小把手，点开显示另外三个软件图标，
-    /// 3 秒无操作自动收起，点图标直接切换（常驻不刷新）。
-    private func sideSwitcher(active: Int) -> some View {
-        HStack {
-            Spacer()
-            if switcherExpanded {
-                VStack(spacing: 14) {
-                    if active == 0 || active == 3 {
-                        Button {
-                            switcherExpanded = false
-                            switcherWork?.cancel()
-                            NotificationCenter.default.post(
-                                name: Notification.Name("WorkHub.requestScan"),
-                                object: nil, userInfo: ["index": active])
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: "barcode.viewfinder")
-                                    .font(.system(size: 22, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 46, height: 46)
-                                    .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
-                                Text("扫码")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.primary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    ForEach(apps.filter { $0.id != active }) { app in
-                        Button {
-                            switcherExpanded = false
-                            switcherWork?.cancel()
-                            model.open(app.id)
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: app.icon)
-                                    .font(.system(size: 22, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 46, height: 46)
-                                    .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 13))
-                                Text(app.title)
-                                    .font(.system(size: 10, weight: .medium))
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .foregroundStyle(.primary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 14)
-                .frame(width: 76)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
-                .overlay(RoundedRectangle(cornerRadius: 22)
-                    .stroke(LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing),
-                            lineWidth: 1))
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 8)
-                        .onChanged { value in
-                            switcherDragY = value.translation.height
-                            switcherWork?.cancel()
-                        }
-                        .onEnded { value in
-                            switcherY = min(max(switcherY + value.translation.height, -320), 320)
-                            switcherDragY = 0
-                        }
-                )
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else {
-                Button {
-                    withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
-                    switcherWork?.cancel()
-                    let work = DispatchWorkItem {
-                        withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
-                    }
-                    switcherWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 18, height: 64)
-                        .background(.ultraThinMaterial,
-                                    in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .offset(y: switcherY + switcherDragY)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
     }
 
     /// 左边缘右滑回主页（唯一返回方式，无主页按钮）：装在窗口上的
@@ -495,6 +396,112 @@ struct WorkHubRootView: View {
         .background(Color.white)
         .preferredColorScheme(.light)
     }
+}
+
+/// 右侧隐藏切换条（独立视图，拖动只重绘自己，不卡网页层）
+struct SideSwitcherView: View {
+    let active: Int
+    let apps: [HubApp]
+    let model: HubModel
+    @State private var switcherExpanded = false
+    @State private var switcherWork: DispatchWorkItem?
+    @AppStorage("workhub.switcher.y") private var switcherY: Double = 0
+    @State private var switcherDragY: Double = 0
+
+/// 右侧隐藏切换条：收起时只露小把手，点开显示另外三个软件图标，
+/// 3 秒无操作自动收起，点图标直接切换（常驻不刷新）。
+var body: some View {
+    HStack {
+        Spacer()
+        if switcherExpanded {
+            VStack(spacing: 14) {
+                if active == 0 || active == 3 {
+                    Button {
+                        switcherExpanded = false
+                        switcherWork?.cancel()
+                        NotificationCenter.default.post(
+                            name: Notification.Name("WorkHub.requestScan"),
+                            object: nil, userInfo: ["index": active])
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "barcode.viewfinder")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 46, height: 46)
+                                .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
+                            Text("扫码")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(apps.filter { $0.id != active }) { app in
+                    Button {
+                        switcherExpanded = false
+                        switcherWork?.cancel()
+                        model.open(app.id)
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: app.icon)
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 46, height: 46)
+                                .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 13))
+                            Text(app.title)
+                                .font(.system(size: 10, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 14)
+            .frame(width: 76)
+            .background(Color.white.opacity(0.85), in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22)
+                .stroke(LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1))
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        switcherDragY = value.translation.height
+                        switcherWork?.cancel()
+                    }
+                    .onEnded { value in
+                        switcherY = min(max(switcherY + value.translation.height, -320), 320)
+                        switcherDragY = 0
+                    }
+            )
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        } else {
+            Button {
+                withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
+                switcherWork?.cancel()
+                let work = DispatchWorkItem {
+                    withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
+                }
+                switcherWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 18, height: 64)
+                    .background(Color.white.opacity(0.85),
+                                in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+    .offset(y: switcherY + switcherDragY)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+}
+
+
 }
 
 /// 左边缘右滑手势处理：跟手右移露出主页，松手按距离/速度完成或回弹，
