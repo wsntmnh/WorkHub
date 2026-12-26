@@ -569,7 +569,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                       self.offlineScanToTransferEnabled,
                       !self.isQuickNavigating else { return }
                 self.offlineTransferWatchTask = nil
-                self.quickNavigate(parent: parent, child: transferTitle) { [weak self] _ in
+                self.quickNavigate(parent: parent, child: transferTitle, viaParent: true) { [weak self] _ in
                     // 不只看快捷回调：路由跳转若整页刷新，回调可能失败，
                     // 填入前还会再确认当前确实是下线驳运页。
                     self?.fillOfflineTransferAfterNavigation(value: value,
@@ -955,6 +955,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 已记住目标页路由时优先直接跳路由（真机证实首页模拟点击一级
     /// 模块无效、二级页点子项有效，路由直达绕开首页点击）。
     func quickNavigate(parent: String, child: String,
+                       viaParent: Bool = false,
                        completion: ((Bool) -> Void)? = nil) {
         guard !isQuickNavigating else { return }
         isQuickNavigating = true
@@ -1310,7 +1311,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         webView.callAsyncJavaScript(body,
                                     arguments: ["parent": parent, "child": child,
                                                 "childAliases": (Self.quickChildAliases[child] ?? [child]).joined(separator: "|"),
-                                                "savedRoute": rememberedRoutes[child] ?? ""],
+                                                "savedRoute": viaParent ? "" : (rememberedRoutes[child] ?? "")],
                                     in: nil,
                                     in: .page) { [weak self] result in
             DispatchQueue.main.async {
