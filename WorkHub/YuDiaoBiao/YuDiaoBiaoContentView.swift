@@ -557,6 +557,8 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         // 网页顶部不要再加一次安全区内边距：网页框已经在状态栏下面了，
         // 再加一次会让顶栏下面多出一大块空白。
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.delaysContentTouches = false
+        webView.scrollView.canCancelContentTouches = true
         // 默认手机版 UA（不设置 customUserAgent），打开就直接进手机版。
         // 以前没登录会自动切电脑版扫码，现在不自动切了：要登录就
         // 点底栏“电脑版”过去扫，登录完再点“手机版”回来。
@@ -581,8 +583,10 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
     }
 
+    private var isModuleActive = false
     @objc private func hubTabChanged(_ note: Notification) {
-        guard (note.userInfo?["index"] as? Int) == 2 else { return }
+        isModuleActive = (note.userInfo?["index"] as? Int) == 2
+        guard isModuleActive else { return }
         refreshAppearance()
     }
 
@@ -721,6 +725,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     ///    用户手动关掉的，这次登录期间不再弹。
     /// 3. 手机版登录页提示卡同理，离开该页自动收起并重置关闭状态。
     private func checkLoginState() {
+        guard isModuleActive else { return }
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         let urlString = webView.url?.absoluteString ?? ""
