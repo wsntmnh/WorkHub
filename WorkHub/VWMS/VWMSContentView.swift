@@ -1504,7 +1504,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 if (cur.tagName === 'BUTTON' || cur.tagName === 'A'
                     || role === 'button' || type === 'button' || type === 'submit') {
                   var bt = ((cur.innerText || cur.value || '') + '')
-                    .replace(/[\s\u00a0\u3000]+/g, '');
+                    .replace(/[\\s\\u00a0\\u3000]+/g, '');
                   if (bt) { textualButton = true; break; }
                 }
                 cur = cur.parentElement;
