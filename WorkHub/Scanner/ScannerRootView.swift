@@ -31,9 +31,42 @@ final class ScanLaunchGate {
     }
 }
 
+/// 当前模块闸：仓储工作台靠 WorkHub.tabChanged 通知传递激活状态
+/// （index 1 = 车架号扫码，-1 = 主页，其余为其它模块）。扫码视图只在
+/// 首次进入扫码模块后才创建（WorkHubApp 的 visited 机制），所以初始
+/// 按激活处理，不破坏扫码页正常启动；之后切走/切回由通知更新。
+/// generation 每次切换递增，异步回调（OCR/相册/定位反解析）靠它
+/// 识别自己是不是已经过期。
+final class ScannerModuleGate {
+    static let shared = ScannerModuleGate()
+    private(set) var isActive = true
+    private(set) var generation = 0
+
+    private init() {
+        // queue 传 nil 同步投递：HubModel 在主线程发通知，闸必须在
+        // QRScannerViewController/LocationManager 的 tabChanged 回调之前
+        // 就更新好（它们注册在闸之后），否则切回扫码时闸还停在旧状态、
+        // 相机被自己挡住启动不了。用 .main 队列会异步延后一拍。
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("WorkHub.tabChanged"),
+            object: nil, queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            let active = (notification.userInfo?["index"] as? Int) == 1
+            guard active != self.isActive else { return }
+            self.isActive = active
+            self.generation += 1
+        }
+    }
+
+    /// 异步任务发起时记下代次，回调时仍是同一代次且模块仍激活才算有效
+    func isCurrent(_ generation: Int) -> Bool {
+        isActive && generation == self.generation
+    }
+}
+
 /// 根视图：先显示启动页，淡出后交给主界面
 struct ScannerRootView: View {
-    var onHome: () -> Void = {}
     var topInset: CGFloat = 54
     /// 启动页停留时长
     private let splashHold: Double = 1.15
@@ -44,7 +77,7 @@ struct ScannerRootView: View {
 
     var body: some View {
         ZStack {
-            ScannerContentView(onHome: onHome, topInset: topInset)
+            ScannerContentView(topInset: topInset)
 
             if showSplash {
                 LaunchSplashView()
