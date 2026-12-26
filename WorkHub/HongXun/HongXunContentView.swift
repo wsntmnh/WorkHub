@@ -2684,14 +2684,18 @@ struct HongXunContentView: View {
     @State private var confirmingClearRecords = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: 44)
+                ZStack(alignment: .bottomTrailing) {
                 HongXunWebViewContainer(webView: model.webView)
                 if let error = model.loadError {
                     errorOverlay(error)
                 }
+                }
             }
+            toolbar
+                .background(Color.white)
         }
         .background(Color.white)
         .preferredColorScheme(.light)
