@@ -40,8 +40,6 @@ final class HubModel: ObservableObject {
     @Published var visited: Set<Int> = []
     /// 右滑回主页跟手位移（0 = 未滑动）
     @Published var dragOffset: CGFloat = 0
-    /// 屏幕宽度（手势回调时更新），算右滑进度用
-    @Published var screenWidth: CGFloat = 390
     /// 状态栏/Home 指示条安全区（扫码页 ignoresSafeArea 会让容器
     /// 安全区失效，故从窗口读取真实值）。
     @Published var topInset: CGFloat = 54
@@ -407,94 +405,146 @@ struct SideSwitcherView: View {
     @State private var switcherWork: DispatchWorkItem?
     @AppStorage("workhub.switcher.y") private var switcherY: Double = 0
     @State private var switcherDragY: Double = 0
+    @State private var switcherDragging = false
 
-/// 右侧隐藏切换条：收起时只露小把手，点开显示另外三个软件图标，
-/// 3 秒无操作自动收起，点图标直接切换（常驻不刷新）。
-var body: some View {
-    HStack {
-        Spacer()
-        if switcherExpanded {
-            VStack(spacing: 14) {
-                if active == 0 || active == 3 {
-                    Button {
-                        switcherExpanded = false
-                        switcherWork?.cancel()
-                        NotificationCenter.default.post(
-                            name: Notification.Name("WorkHub.requestScan"),
-                            object: nil, userInfo: ["index": active])
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "barcode.viewfinder")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 46, height: 46)
-                                .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
-                            Text("扫码")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-                ForEach(apps.filter { $0.id != active }) { app in
-                    Button {
-                        switcherExpanded = false
-                        switcherWork?.cancel()
-                        model.open(app.id)
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: app.icon)
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 46, height: 46)
-                                .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 13))
-                            Text(app.title)
-                                .font(.system(size: 10, weight: .medium))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.vertical, 14)
-            .frame(width: 76)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 22))
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { value in
-                        switcherDragY = value.translation.height
-                        switcherWork?.cancel()
-                    }
-                    .onEnded { value in
-                        switcherY = min(max(switcherY + value.translation.height, -320), 320)
-                        switcherDragY = 0
-                    }
-            )
-            .offset(y: switcherY + switcherDragY)
-            .transition(.move(edge: .trailing).combined(with: .opacity))
-        } else {
-            Button {
-                withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
-                switcherWork?.cancel()
-                let work = DispatchWorkItem {
-                    withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
-                }
-                switcherWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 18, height: 64)
-                    .background(Color.blue.gradient,
-                                in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
-            }
-            .buttonStyle(.plain)
-        }
+    /// 面板估算高度：每项图标 46 + 标签约 14 + 间距，上下内边距 14。
+    /// 上汽/鸿讯多一个扫码项。钳制拖动范围时按它算，保证面板不拖出屏外。
+    private var panelHeight: Double {
+        let itemCount = Double(apps.filter { $0.id != active }.count
+                               + ((active == 0 || active == 3) ? 1 : 0))
+        return itemCount * 64 + max(itemCount - 1, 0) * 14 + 28
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+
+    /// 按屏高钳制纵向偏移：面板居中为 0，上下最多到面板边缘贴近屏幕边缘
+    /// （留 12pt 边距）。旧版写死 ±320，小屏会拖出屏外、大屏又拖不到位。
+    private func clampedY(_ y: Double, screenHeight: Double) -> Double {
+        let limit = max(screenHeight / 2 - panelHeight / 2 - 12, 0)
+        return min(max(y, -limit), limit)
+    }
+
+    /// 排 3 秒无操作自动收起（展开、拖动结束都重新排，拖动中取消）
+    private func scheduleSwitcherCollapse() {
+        switcherWork?.cancel()
+        let work = DispatchWorkItem {
+            withAnimation(.easeIn(duration: 0.22)) { switcherExpanded = false }
+        }
+        switcherWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    /// 右侧隐藏切换条：收起时只露小把手，点开显示扫码（上汽/鸿讯）+ 另外
+    /// 三个软件图标，3 秒无操作自动收起，点图标直接切换（常驻不刷新）。
+    /// 把手与面板共用同一纵向偏移，展开/收起不跳位；拖动时禁用动画 +
+    /// compositingGroup 整层合成，避免拖动残影。
+    var body: some View {
+        GeometryReader { geo in
+            let baseY = clampedY(switcherY, screenHeight: geo.size.height)
+            let liveY = clampedY(switcherY + switcherDragY, screenHeight: geo.size.height)
+            HStack {
+                Spacer()
+                if switcherExpanded {
+                    VStack(spacing: 14) {
+                        if active == 0 || active == 3 {
+                            Button {
+                                switcherExpanded = false
+                                switcherWork?.cancel()
+                                NotificationCenter.default.post(
+                                    name: Notification.Name("WorkHub.requestScan"),
+                                    object: nil, userInfo: ["index": active])
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "barcode.viewfinder")
+                                        .font(.system(size: 22, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 46, height: 46)
+                                        .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
+                                    Text("扫码")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(apps.filter { $0.id != active }) { app in
+                            Button {
+                                switcherExpanded = false
+                                switcherWork?.cancel()
+                                model.open(app.id)
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: app.icon)
+                                        .font(.system(size: 22, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 46, height: 46)
+                                        .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 13))
+                                    Text(app.title)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .foregroundStyle(.primary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 14)
+                    .frame(width: 76)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 22))
+                    // 整层先合成再位移，拖动时不逐个子视图重绘出残影
+                    .compositingGroup()
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 8)
+                            .onChanged { value in
+                                switcherDragging = true
+                                switcherDragY = value.translation.height
+                                switcherWork?.cancel()
+                            }
+                            .onEnded { value in
+                                switcherY = clampedY(switcherY + value.translation.height,
+                                                     screenHeight: geo.size.height)
+                                switcherDragY = 0
+                                switcherDragging = false
+                                // 拖完重新排 3 秒收起，不会拖完立刻被旧定时器收掉
+                                scheduleSwitcherCollapse()
+                            }
+                    )
+                    .offset(y: liveY)
+                    // 拖动禁用动画：offset 跟手直达，不被隐式动画拖出残影
+                    .animation(nil, value: switcherDragY)
+                    .transaction { transaction in
+                        if switcherDragging { transaction.animation = nil }
+                    }
+                    // 只从右侧滑入，不叠 opacity（半透明过渡是残影来源之一）
+                    .transition(.move(edge: .trailing))
+                } else {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
+                        scheduleSwitcherCollapse()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 18, height: 64)
+                            .background(Color.blue.gradient,
+                                        in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                    // 把手跟随面板偏移：拖到哪收起把手就在哪，展开不跳位
+                    .compositingGroup()
+                    .offset(y: baseY)
+                    .animation(nil, value: switcherDragY)
+                    .transition(.move(edge: .trailing))
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .trailing)
+        }
+        .onDisappear {
+            switcherWork?.cancel()
+            switcherWork = nil
+            switcherExpanded = false
+            switcherDragY = 0
+            switcherDragging = false
+        }
     }
 }
 
@@ -506,7 +556,6 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     @objc func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
         guard let model, model.activeApp != nil else { return }
         let width = pan.view?.bounds.width ?? 390
-        if abs(model.screenWidth - width) > 0.5 { model.screenWidth = width }
         let dx = pan.translation(in: pan.view).x
         switch pan.state {
         case .began:
@@ -553,54 +602,3 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     ) -> Bool { true }
 }
 
-/// 可拖动悬浮扫码按钮：点按扫码，长按/拖动移动位置并记住（下次还在），
-/// 拖动距离超过阈值不误触扫码。位置按模块分别保存。
-struct DraggableScanButton: View {
-    let storageKey: String
-    let action: () -> Void
-    @AppStorage private var savedX: Double
-    @AppStorage private var savedY: Double
-    @State private var dragOffset: CGSize = .zero
-    @State private var hidden = false
-
-    init(storageKey: String, action: @escaping () -> Void) {
-        self.storageKey = storageKey
-        self.action = action
-        _savedX = AppStorage(wrappedValue: 0, "scanButton.\(storageKey).x")
-        _savedY = AppStorage(wrappedValue: 0, "scanButton.\(storageKey).y")
-    }
-
-    var body: some View {
-        Label("扫码", systemImage: "barcode.viewfinder")
-            .font(.headline)
-            .foregroundStyle(.white)
-            .padding(.horizontal, 22)
-            .frame(height: 54)
-            .background(Color.blue, in: Capsule())
-            .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-            .offset(x: savedX + dragOffset.width + (hidden ? 86 : 0), y: savedY + dragOffset.height)
-            .opacity(hidden ? 0.55 : 1)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        dragOffset = value.translation
-                    }
-                    .onEnded { value in
-                        let distance = hypot(value.translation.width, value.translation.height)
-                        if distance < 8 {
-                            dragOffset = .zero
-                            if hidden { hidden = false } else { action() }
-                        } else if value.translation.width > 60 {
-                            // 向右拖到边缘隐藏，只露一小条，点一下恢复
-                            hidden = true
-                            dragOffset = .zero
-                        } else {
-                            // 限制在屏幕内大致范围（默认右下角为原点）
-                            savedX = min(max(savedX + value.translation.width, -320), 0)
-                            savedY = min(max(savedY + value.translation.height, -640), 0)
-                            dragOffset = .zero
-                        }
-                    }
-            )
-    }
-}
