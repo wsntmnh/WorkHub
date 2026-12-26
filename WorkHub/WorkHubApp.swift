@@ -125,7 +125,7 @@ struct WorkHubRootView: View {
 
             ZStack {
                 if model.visited.contains(0) {
-                    VWMSContentView(onHome: { model.goHome() })
+                    VWMSContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         .opacity(model.activeApp == 0 ? 1 : 0)
@@ -133,13 +133,13 @@ struct WorkHubRootView: View {
                         .accessibilityHidden(model.activeApp != 0)
                 }
                 if model.visited.contains(1) {
-                    ScannerRootView(onHome: { model.goHome() }, topInset: model.topInset)
+                    ScannerRootView(topInset: model.topInset)
                         .opacity(model.activeApp == 1 ? 1 : 0)
                         .allowsHitTesting(model.activeApp == 1)
                         .accessibilityHidden(model.activeApp != 1)
                 }
                 if model.visited.contains(2) {
-                    YuDiaoBiaoContentView(onHome: { model.goHome() })
+                    YuDiaoBiaoContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         .opacity(model.activeApp == 2 ? 1 : 0)
@@ -147,7 +147,7 @@ struct WorkHubRootView: View {
                         .accessibilityHidden(model.activeApp != 2)
                 }
                 if model.visited.contains(3) {
-                    HongXunContentView(onHome: { model.goHome() })
+                    HongXunContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         .opacity(model.activeApp == 3 ? 1 : 0)
