@@ -1656,7 +1656,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 }
                 if Task.isCancelled { return }
                 guard let self else { return }
-                self.autoFillCredential()
+                await self.autoFillCredential()
             }
         }
     }
@@ -2085,7 +2085,7 @@ extension HongXunWebViewModel: WKScriptMessageHandler {
                 self.lastAutoLoginAttemptAt = nil
                 self.checkPendingCredentialSave()
             } else if type == "loginReady" {
-                self.autoFillCredential()
+                await self.autoFillCredential()
             } else if type == "credential",
                       let username = body["username"] as? String,
                       let password = body["password"] as? String,
