@@ -540,6 +540,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                                            transferTitle: String = "下线驳运") {
         offlineTransferWatchTask?.cancel()
         offlineTransferWatchTask = Task { @MainActor [weak self] in
+            var sawSignatureChange = baseline.isEmpty
             for attempt in 0..<300 {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
                 if Task.isCancelled { return }
@@ -548,11 +549,18 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                       self.offlineScanToTransferEnabled else { return }
                 let snapshot = await self.offlineScanSnapshot(value: value, targetTitle: scanTitle)
                 if Task.isCancelled { return }
+                // 成功签名与填入前不同（含先消失再出现）才算本次成功，
+                // 页面留着的旧成功信息不误跳驳运。
+                if (snapshot?["signature"] ?? "") != baseline {
+                    sawSignatureChange = true
+                }
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
+                      sawSignatureChange,
                       snapshot?["title"] == scanTitle,
                       snapshot?["hasSuccess"] == "1",
-                      snapshot?["hasValue"] == "1" else {
+                      snapshot?["hasValue"] == "1",
+                      !(snapshot?["signature"] ?? "").isEmpty else {
                     continue
                 }
                 // 等本次填入/自动点确认结束；填入失败时监听会被取消。
@@ -1221,7 +1229,40 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           }
           return '';
         }
+        function topTitleIs(wantText){
+          var want = norm(wantText);
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', '.van-nav-bar .van-ellipsis'];
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            for (var si = 0; si < sels.length; si++) {
+              var els = [];
+              try { els = all[d].querySelectorAll(sels[si]); } catch(e) {}
+              for (var i = 0; i < els.length; i++) {
+                if (visible(els[i]) &&
+                    norm(els[i].innerText || els[i].textContent || '') === want) return true;
+              }
+            }
+          }
+          var topLimit = (window.innerHeight || 0) * 0.18;
+          for (var d2 = 0; d2 < all.length; d2++) {
+            var els2 = all[d2].querySelectorAll('div, span, p, h1, h2, h3, header, nav, section, a');
+            for (var j = 0; j < els2.length; j++) {
+              var el = els2[j];
+              if (norm(el.innerText || el.textContent || '') !== want) continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              if (r.top < 0 || r.top > topLimit) continue;
+              var win = el.ownerDocument.defaultView || window;
+              if ((parseFloat(win.getComputedStyle(el).fontSize) || 0) >= 14) return true;
+            }
+          }
+          return false;
+        }
         function arrived(){
+          if (viaParent) return navTitle() === norm(child);
           return navTitle() === norm(child) || (hasVinInput() && !!findChild());
         }
         // 路由记忆直达：已记住目标页 URL 时直接跳，轮询确认到达；
@@ -1260,16 +1301,40 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         var deadline = Date.now() + 10000;
         var backs = 0;
         var enteredParent = false;
+        var visitedParent = false;
         while (Date.now() < deadline) {
+          if (viaParent && !visitedParent) {
+            // 先真退到管理页：标题是父项且子项可见，才允许点子项。
+            if (topTitleIs(parent) && findChild()) {
+              visitedParent = true;
+              enteredParent = true;
+            } else if (findText(parent) && !hasVinInput() && !topTitleIs(child)) {
+              // 在首页等上级页：点父项进管理页。
+              var pEl = findText(parent);
+              var bP = pageMark();
+              await tapChain(pEl, function(){
+                return topTitleIs(parent) || pageMark() !== bP;
+              });
+              await sleep(120);
+              continue;
+            } else {
+              if (backs >= 3) return 'parent-notfound';
+              backs++;
+              await goBack();
+              await sleep(120);
+              continue;
+            }
+          }
           // 已在操作页（有 VIN 输入框且子项文字是标题）：直接算到达。
-          if (hasVinInput() && findChild() && !findText(parent)) return 'ok';
+          if (!viaParent && hasVinInput() && findChild() && !findText(parent)) return 'ok';
           // 已在二级页（子项直接可见）：真实点击子项，页面变化算成功。
           var childEl = findChild();
           // 二级页标题就是一级模块名，所以子项可见时优先点子项。
           if (childEl) {
             var beforeChild = pageMark();
             var childOk = await tapChain(childEl, function(){
-              return pageMark() !== beforeChild || hasVinInput();
+              return viaParent ? navTitle() === norm(child)
+                               : (pageMark() !== beforeChild || hasVinInput());
             });
             return childOk ? 'ok' : 'child-no-reaction';
           }
@@ -1296,7 +1361,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (!target) return 'child-notfound';
             var beforeTarget = pageMark();
             var targetOk = await tapChain(target, function(){
-              return pageMark() !== beforeTarget || hasVinInput();
+              return viaParent ? navTitle() === norm(child)
+                               : (pageMark() !== beforeTarget || hasVinInput());
             });
             return targetOk ? 'ok' : 'child-no-reaction';
           }
@@ -1311,7 +1377,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         webView.callAsyncJavaScript(body,
                                     arguments: ["parent": parent, "child": child,
                                                 "childAliases": (Self.quickChildAliases[child] ?? [child]).joined(separator: "|"),
-                                                "savedRoute": viaParent ? "" : (rememberedRoutes[child] ?? "")],
+                                                "savedRoute": viaParent ? "" : (rememberedRoutes[child] ?? ""),
+                                                "viaParent": viaParent ? "1" : ""],
                                     in: nil,
                                     in: .page) { [weak self] result in
             DispatchQueue.main.async {
