@@ -136,10 +136,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 本次扫码是否由点 VIN 框触发（取消后下一次点框放行手输）。
     private var vinTapScanActive = false
     private var lastVinTapScanAt: Date?
-    /// 原生侧扫码抑制截止：识别填入后一段时间内网页 VIN 拦截请求一律忽略。
-    /// 抑制只存网页 JS 时页面跳转/重载就丢失（新文档 suppressUntil=0），
-    /// 页面自动聚焦 VIN 框即误判重开扫码——循环根因之一，故原生再加一道。
+    /// 原生侧硬抑制截止：只挡扫码页关闭动画的杂散点按（约 0.45 秒），
+    /// 到期后真实点按立即放行（红框扫下一辆/左点填入），不再叠加数秒。
     private var vinTapSuppressUntil: Date?
+    /// 软抑制截止：只挡合成/程序事件（页面自动聚焦、合成点击重开
+    /// 网页慢扫码），不挡真实点按；页面跳转丢 JS 状态时靠它补回。
+    private var vinTapSoftSuppressUntil: Date?
     /// 手动登录时捕获、等确认登录成功后再存 Keychain 的账号密码。
     /// 不弹保存确认（弹窗容易在页面跳转时被错过，导致每次重开都要手输）；
     /// 也不在点登录瞬间就存，避免把输错的密码存下来覆盖正确的。
@@ -298,7 +300,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// （Ws 要求扫完自动点确认）；只点「确认」，不点提交/保存/入库等。
     /// 鸿讯物流要全部车架号：完整填入，剪贴板也是完整的。
     func fillScannedValue(_ rawValue: String, method: String = "条码") {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 17 位 VIN 字符集（无 I/O/Q）统一大写再填/复制/记录，
+        // 小写条码内容不原样进表单；非 VIN 码不改动。
+        if trimmed.count == 17,
+           trimmed.uppercased().allSatisfy({ "ABCDEFGHJKLMNPRSTUVWXYZ0123456789".contains($0) }) {
+            trimmed = trimmed.uppercased()
+        }
         recordScan(vin: trimmed, last6: String(trimmed.suffix(6)), method: method)
         UIPasteboard.general.string = trimmed
         performFillScannedValue(trimmed)
@@ -319,7 +327,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           var v = \(json)[0];
           window.__vwmsFillToken = (window.__vwmsFillToken || 0) + 1;
           var myFillToken = window.__vwmsFillToken;
-          if (window.__vwmsVinTapSuppress) window.__vwmsVinTapSuppress(8000);
+          // 只续软抑制不重叠硬抑制：硬抑制已在扫码成功时起算，
+          // 真实点按约 450ms 后放行，不被回填开始再推迟。
+          if (window.__vwmsVinTapSuppress) window.__vwmsVinTapSuppress(8000, 0);
           function docs(root, out){
             out.push(root);
             try {
@@ -347,43 +357,125 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             return true;
           }
           var allDocs = docs(document, []);
+          function hintText(node){
+            if (!node || !node.getAttribute) return '';
+            var t = '';
+            ['placeholder','aria-label','name','id','title','data-placeholder'].forEach(function(a){
+              t += ' ' + (node.getAttribute(a) || '');
+            });
+            return t;
+          }
+          function hasNonVinHint(t){
+            return /目的库区|目的库道|目的库位|电检库位|库区|库道|库位/.test(t || '');
+          }
+          // 祖先容器里可见输入框个数（hidden 不算）：标签只在同容器
+          // 只有一个输入框时才归属该框，多框表单容器的文字不串行。
+          function containerInputCount(cur){
+            if (!cur.querySelectorAll) return 99;
+            var list = cur.querySelectorAll('input, textarea'), n = 0;
+            for (var i = 0; i < list.length; i++) {
+              if ((list[i].type || '').toLowerCase() !== 'hidden') n++;
+            }
+            return n;
+          }
+          // 多框容器里按距输入框中心最近的精确标签归属：
+          // 1=库位类 2=扫VIN码 3=VIN码/车架号，0=无近标签。
+          function nearestLabelKind(el, root){
+            var er = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!er || er.height <= 0 || !root.querySelectorAll) return 0;
+            var cy = (er.top + er.bottom) / 2;
+            var nonVinWords = ['目的库区','目的库道','目的库位','电检库位','库区','库道','库位'];
+            var vinWords = ['VIN码','车架号','VIN'];
+            var els = root.querySelectorAll('div, span, label, p');
+            var best = 1e9, kind = 0;
+            for (var i = 0; i < els.length; i++) {
+              var lt = ((els[i].textContent || '') + '')
+                .replace(/\\s+/g, '').replace(/^\\*/, '').replace(/[:：]$/, '');
+              var k = 0;
+              if (lt === '扫VIN码') k = 2;
+              else if (nonVinWords.indexOf(lt) >= 0) k = 1;
+              else if (vinWords.indexOf(lt.toUpperCase()) >= 0) k = 3;
+              if (!k) continue;
+              var lr = els[i].getBoundingClientRect();
+              if (lr.height <= 0) continue;
+              var dist = Math.abs((lr.top + lr.bottom) / 2 - cy);
+              if (dist < best) { best = dist; kind = k; }
+            }
+            return best < 40 ? kind : 0;
+          }
+          // 库位类框排除（优先级最高）：自身提示含库区/库道/库位，
+          // 或单输入框容器（同行标签/占位文字）含目的库位/电检库位等，
+          // 即使同表单别处有 VIN 字样也不填车架号进去。
+          function isNonVinField(el){
+            if (!el) return true;
+            if (hasNonVinHint(hintText(el))) return true;
+            var cur = el.parentElement;
+            for (var depth = 0; depth < 6 && cur; depth++) {
+              if (containerInputCount(cur) !== 1) { if (nearestLabelKind(el, cur) === 1) return true; break; }
+              if (hasNonVinHint(hintText(cur))) return true;
+              var phEl = cur.querySelector ? cur.querySelector(
+                '.uni-input-placeholder, [class*="placeholder"]') : null;
+              var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+              if (phText && hasNonVinHint(phText)) return true;
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var txt = (r && r.height > 0 && r.height <= 160)
+                ? ((cur.innerText || cur.textContent || '') + '').trim() : '';
+              if (txt.length <= 80 && hasNonVinHint(txt)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function isVinField(el){
+            if (!el || isNonVinField(el)) return false;
+            if (hintText(el).toUpperCase().indexOf('VIN') >= 0) return true;
+            var cur = el.parentElement;
+            for (var depth = 0; depth < 6 && cur; depth++) {
+              if (containerInputCount(cur) !== 1) { var lk = nearestLabelKind(el, cur); if (lk === 2 || lk === 3) return true; break; }
+              if (hintText(cur).toUpperCase().indexOf('VIN') >= 0) return true;
+              var phEl = cur.querySelector ? cur.querySelector(
+                '.uni-input-placeholder, [class*="placeholder"]') : null;
+              var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+              if (phText.toUpperCase().indexOf('VIN') >= 0) return true;
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var txt = (r && r.height > 0 && r.height <= 160)
+                ? ((cur.innerText || cur.textContent || '') + '').trim() : '';
+              if (txt.length <= 80 && (txt.toUpperCase().indexOf('VIN') >= 0
+                  || txt.indexOf('车架号') >= 0)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
           var target = null;
-          // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
+          // 扫码前明确聚焦并标记的框优先（用户指哪填哪），库位框除外。
+          for (var d = 0; d < allDocs.length && !target; d++) {
+            var marked = allDocs[d].querySelector('[data-vwms-target]');
+            if (marked && usable(marked) && !isNonVinField(marked)) target = marked;
+            else if (marked) marked.removeAttribute('data-vwms-target');
+          }
+          // 其次 placeholder/同行标签含 VIN 的输入框（操作页 VIN 框）。
           for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
             var vinList = allDocs[d0].querySelectorAll('input, textarea');
             for (var vi = 0; vi < vinList.length; vi++) {
-              var ph = ((vinList[vi].getAttribute('placeholder') || '') + ' '
-                + (vinList[vi].getAttribute('aria-label') || '')).toUpperCase();
-              var anc = vinList[vi].parentElement, ancVin = false;
-              for (var ad = 0; ad < 6 && anc; ad++) {
-                var aph = ((anc.getAttribute && anc.getAttribute('placeholder')) || '').toUpperCase();
-                var ar = anc.getBoundingClientRect ? anc.getBoundingClientRect() : null;
-                var atxt = (ar && ar.height <= 160)
-                  ? ((anc.innerText || anc.textContent || '') + '').trim() : '';
-                if (aph.indexOf('VIN') >= 0
-                    || (atxt.length <= 80 && atxt.toUpperCase().indexOf('VIN') >= 0)) { ancVin = true; break; }
-                anc = anc.parentElement;
-              }
-              if ((ph.indexOf('VIN') >= 0 || ancVin) && usable(vinList[vi])) { target = vinList[vi]; break; }
+              if (usable(vinList[vi]) && isVinField(vinList[vi])) { target = vinList[vi]; break; }
             }
-          }
-          for (var d = 0; d < allDocs.length && !target; d++) {
-            var marked = allDocs[d].querySelector('[data-vwms-target]');
-            if (usable(marked)) target = marked;
           }
           if (!target) {
             for (var d2 = 0; d2 < allDocs.length && !target; d2++) {
               var a = allDocs[d2].activeElement;
-              if (usable(a)) target = a;
+              if (usable(a) && !isNonVinField(a)) target = a;
             }
           }
           if (!target) {
-            for (var d3 = 0; d3 < allDocs.length && !target; d3++) {
+            // 兜底只认全页唯一可用非库位框；多框时不猜第一个，
+            // 宁可报 nofield 让用户长按粘贴，也不填错框。
+            var generic = [];
+            for (var d3 = 0; d3 < allDocs.length; d3++) {
               var list = allDocs[d3].querySelectorAll('input, textarea, [contenteditable="true"]');
               for (var i = 0; i < list.length; i++) {
-                if (usable(list[i])) { target = list[i]; break; }
+                if (usable(list[i]) && !isNonVinField(list[i])) generic.push(list[i]);
               }
             }
+            if (generic.length === 1) target = generic[0];
           }
           if (!target) return 'nofield';
           function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
@@ -409,12 +501,23 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return out;
           }
+          // 位置/文本签名（同步上汽做法）：填入前已有确认即使被
+          // SPA 重渲染换掉元素，只要位置尺寸文本签名未变就不点；
+          // 只点填入后新出现且签名变化的确认。
+          function confirmSig(el){
+            var r = el.getBoundingClientRect();
+            return normText(el.innerText || el.textContent || el.value || '')
+              + '|' + Math.round(r.left / 4) + ',' + Math.round(r.top / 4) + ','
+              + Math.round(r.width / 4) + ',' + Math.round(r.height / 4);
+          }
           var preExistingConfirms = visibleConfirms();
+          var preConfirmSigs = preExistingConfirms.map(confirmSig);
           function newConfirmButton(){
             var best = null, bestArea = 0;
             var now = visibleConfirms();
             for (var i = 0; i < now.length; i++) {
               if (preExistingConfirms.indexOf(now[i]) >= 0) continue;
+              if (preConfirmSigs.indexOf(confirmSig(now[i])) >= 0) continue;
               var r = now[i].getBoundingClientRect();
               var area = r.width * r.height;
               if (!best || area < bestArea) { best = now[i]; bestArea = area; }
@@ -447,20 +550,27 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 编辑事件更新，直接改 value 只改显示、模型为空，保存转圈。
           var win = target.ownerDocument.defaultView || window;
           var filled = false;
+          function normVal(s){ return ((s || '') + '').replace(/\\s+/g, '').toUpperCase(); }
+          // 程序聚焦标记：软抑制的 focusin 拦截只挡页面自动聚焦，
+          // 不挡本次回填自己的 focus（否则 insertText 落在失焦框上）。
+          window.__vwmsProgramFocus = true;
+          if (win !== window) win.__vwmsProgramFocus = true;
           try { target.focus(); } catch(e) {}
+          window.__vwmsProgramFocus = false;
+          if (win !== window) win.__vwmsProgramFocus = false;
           if (target.isContentEditable) {
             var okEdit = false;
             try {
               target.ownerDocument.execCommand('selectAll', false, null);
               okEdit = target.ownerDocument.execCommand('insertText', false, v);
             } catch(e) {}
-            if (!okEdit || (target.textContent || '') !== v) target.textContent = v;
-            filled = ((target.textContent || '') === v);
+            if (!okEdit || normVal(target.textContent) !== normVal(v)) target.textContent = v;
+            filled = (normVal(target.textContent) === normVal(v));
           } else {
             var ok = false;
             try { target.select(); } catch(e) {}
             try { ok = target.ownerDocument.execCommand('insertText', false, v); } catch(e) {}
-            if (!ok || target.value !== v) {
+            if (!ok || normVal(target.value) !== normVal(v)) {
               var proto = target.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
               var setter = Object.getOwnPropertyDescriptor(proto, 'value');
               if (target._valueTracker) { try { target._valueTracker.setValue(''); } catch(e) {} }
@@ -468,12 +578,23 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               try { target.dispatchEvent(new win.InputEvent('input', {bubbles:true, inputType:'insertText', data:v})); }
               catch(e) { target.dispatchEvent(new win.Event('input', {bubbles:true})); }
             }
-            filled = (target.value === v);
+            filled = (normVal(target.value) === normVal(v));
           }
           window.__vwmsLastVin = v;
           if (win !== window) win.__vwmsLastVin = v;
-          // 成功才登记去重（带元素标识），与 tap 脚本 window 级共享，
-          // 回填后紧接着的点框/合成事件不再重复填同一 VIN。
+          // 登记本次尝试（成败都记）：失败后同一次点按的后续事件
+          // 不反复 insertText，tap 脚本据此放行手动输入；成功才
+          // 另登记去重，与 tap 脚本 window 级共享。
+          window.__vwmsLastFillAttemptAt = Date.now();
+          window.__vwmsLastFillAttemptVin = v;
+          window.__vwmsLastFillAttemptEl = target;
+          window.__vwmsLastFillAttemptOk = filled;
+          if (win !== window) {
+            win.__vwmsLastFillAttemptAt = window.__vwmsLastFillAttemptAt;
+            win.__vwmsLastFillAttemptVin = v;
+            win.__vwmsLastFillAttemptEl = target;
+            win.__vwmsLastFillAttemptOk = filled;
+          }
           if (filled) {
             window.__vwmsLastAutoFillAt = Date.now();
             window.__vwmsLastAutoFillVin = v;
@@ -516,7 +637,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           while (waited <= 3000) {
             if (window.__vwmsFillToken !== myFillToken) return 'superseded';
             var btn = newConfirmButton();
-            if (btn) { tapEl(btn); return 'confirmed'; }
+            if (btn) {
+              if (window.__vwmsFillToken !== myFillToken) return 'superseded';
+              tapEl(btn); return 'confirmed';
+            }
             await sleep(60);
             waited += 60;
           }
@@ -530,12 +654,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                    let text = resultValue as? String {
                     code = text
                 }
-                // 填入完成后续抑制窗口：页面响应后自动聚焦 VIN 框
-                // （准备下一辆）不重开扫码，真实点按不受影响。
+                // 填入完成只续软抑制（挡页面自动聚焦/合成点击重开
+                // 网页慢扫码），不续硬抑制：真实点按立即放行，
+                // 不再出现扫码后约 7 秒点框无反应。
                 if code == "confirmed" || code == "filled" {
-                    self.vinTapSuppressUntil = Date().addingTimeInterval(2.5)
+                    self.vinTapSoftSuppressUntil = Date().addingTimeInterval(5)
                     self.webView.evaluateJavaScript(
-                        "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000);",
+                        "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000, 0);",
                         completionHandler: nil)
                 }
                 switch code {
@@ -574,6 +699,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           window.__vwmsLastAutoFillAt = window.__vwmsLastAutoFillAt || 0;
           window.__vwmsLastAutoFillVin = window.__vwmsLastAutoFillVin || '';
           window.__vwmsLastAutoFillEl = window.__vwmsLastAutoFillEl || null;
+          window.__vwmsLastFillAttemptAt = window.__vwmsLastFillAttemptAt || 0;
+          window.__vwmsLastFillAttemptVin = window.__vwmsLastFillAttemptVin || '';
+          window.__vwmsLastFillAttemptEl = window.__vwmsLastFillAttemptEl || null;
+          window.__vwmsLastFillAttemptOk = !!window.__vwmsLastFillAttemptOk;
           var awaitingTimer = null;
           function setAwaiting(){
             window.__vwmsVinTapAwaiting = true;
@@ -594,14 +723,16 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             clearAwaiting();
           };
           window.__vwmsVinTapReset = function(){ clearAwaiting(); };
-          // 填入抑制窗口：扫码填入后程序 focus/页面自动聚焦/合成点击
-          // 不得误判为用户点 VIN 框而重开扫码（循环）。真实点按不受影响。
-          window.__vwmsVinTapSuppress = function(ms){
-            window.__vwmsVinTapSuppressUntil = Date.now() + (ms || 5000);
-            // 硬抑制 2.5 秒：连真实指针事件也挡（扫码页关闭动画期间
-            // 落到网页的点按/延迟 click 曾绕过抑制重开扫码）；过后真实
-            // 用户再点 VIN 框正常开扫码。程序事件/focusin 挡满抑制窗口。
-            window.__vwmsVinTapHardSuppressUntil = Date.now() + 2500;
+          // 抑制分两层：软抑制（ms）只挡合成/程序事件——页面自动
+          // 聚焦、合成点击不得重开网页慢扫码；硬抑制只挡扫码页关闭
+          // 动画的杂散真实点按，默认至多 450ms，真实点按尽快放行。
+          // 第二参 hardMs 可传 0（填入完成/页面跳转补软抑制时不
+          // 重新叠加硬抑制，避免扫码后数秒点框无反应）。
+          window.__vwmsVinTapSuppress = function(ms, hardMs){
+            var soft = ms || 5000;
+            window.__vwmsVinTapSuppressUntil = Date.now() + soft;
+            var hard = (typeof hardMs === 'number') ? hardMs : Math.min(450, soft);
+            window.__vwmsVinTapHardSuppressUntil = Date.now() + Math.max(0, hard);
             clearAwaiting();
           };
           function vinHintText(node){
@@ -615,22 +746,79 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           function hasNonVinHint(t){
             return /目的库区|目的库道|目的库位|电检库位|库区|库道|库位/.test(t || '');
           }
+          // 祖先容器可见输入框个数：标签/占位只在同容器只有一个
+          // 输入框时归属该框，多框表单容器的 VIN/库位文字不串行。
+          function containerInputCount(cur){
+            if (!cur.querySelectorAll) return 99;
+            var list = cur.querySelectorAll('input, textarea'), n = 0;
+            for (var i = 0; i < list.length; i++) {
+              if ((list[i].type || '').toLowerCase() !== 'hidden') n++;
+            }
+            return n;
+          }
+          // 多框容器里按距输入框中心最近的精确标签归属：
+          // 1=库位类 2=扫VIN码 3=VIN码/车架号，0=无近标签。
+          function nearestLabelKind(el, root){
+            var er = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!er || er.height <= 0 || !root.querySelectorAll) return 0;
+            var cy = (er.top + er.bottom) / 2;
+            var nonVinWords = ['目的库区','目的库道','目的库位','电检库位','库区','库道','库位'];
+            var vinWords = ['VIN码','车架号','VIN'];
+            var els = root.querySelectorAll('div, span, label, p');
+            var best = 1e9, kind = 0;
+            for (var i = 0; i < els.length; i++) {
+              var lt = ((els[i].textContent || '') + '')
+                .replace(/\\s+/g, '').replace(/^\\*/, '').replace(/[:：]$/, '');
+              var k = 0;
+              if (lt === '扫VIN码') k = 2;
+              else if (nonVinWords.indexOf(lt) >= 0) k = 1;
+              else if (vinWords.indexOf(lt.toUpperCase()) >= 0) k = 3;
+              if (!k) continue;
+              var lr = els[i].getBoundingClientRect();
+              if (lr.height <= 0) continue;
+              var dist = Math.abs((lr.top + lr.bottom) / 2 - cy);
+              if (dist < best) { best = dist; kind = k; }
+            }
+            return best < 40 ? kind : 0;
+          }
+          // 库位类框：自身提示或单框同容器标签/占位含目的库位、
+          // 电检库位、库区、库道——优先级高于同表单别处的 VIN。
+          function isNonVinInput(el){
+            if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+            if (hasNonVinHint(vinHintText(el))) return true;
+            var cur = el.parentElement;
+            for (var depth = 0; depth < 6 && cur; depth++) {
+              if (containerInputCount(cur) !== 1) { if (nearestLabelKind(el, cur) === 1) return true; break; }
+              if (hasNonVinHint(vinHintText(cur))) return true;
+              var phEl = cur.querySelector ? cur.querySelector(
+                '.uni-input-placeholder, [class*="placeholder"]') : null;
+              var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+              if (phText && hasNonVinHint(phText)) return true;
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var txt = (r && r.height > 0 && r.height <= 160)
+                ? ((cur.innerText || cur.textContent || '') + '').trim() : '';
+              if (txt.length <= 80 && hasNonVinHint(txt)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
           function isVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
             if (el.disabled) return false;
-            if (hasNonVinHint(vinHintText(el))) return false;
+            if (isNonVinInput(el)) return false;
             if (vinHintText(el).indexOf('VIN') >= 0) return true;
             // uni-app: placeholder 在 uni-input 组件属性或
             // .uni-input-placeholder 占位 div 上，内层 input 无 placeholder。
+            // 只认单框容器，多框表单里别行的 VIN 标签不算本框。
             var cur = el.parentElement;
             for (var depth = 0; depth < 6 && cur; depth++) {
+              if (containerInputCount(cur) !== 1) { var lk = nearestLabelKind(el, cur); if (lk === 2 || lk === 3) return true; break; }
               if (vinHintText(cur).indexOf('VIN') >= 0) return true;
               var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
               if (r && r.height > 0 && r.height <= 160) {
                 var phEl = cur.querySelector ? cur.querySelector(
                   '.uni-input-placeholder, [class*="placeholder"]') : null;
                 var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
-                if (phText && hasNonVinHint(phText)) return false;
                 if (phText.toUpperCase().indexOf('VIN') >= 0) return true;
                 var txt = ((cur.innerText || cur.textContent || '') + '').trim();
                 if (txt.length <= 80 && (txt.toUpperCase().indexOf('VIN') >= 0
@@ -660,27 +848,37 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return null;
           }
-          // 标签同水平带判定：标签与点按中心距收紧到 <24，
-          // 相邻行（库位等）不再串行误判。
+          // 标签同水平带判定：只认距点按中心最近的标签（<24），
+          // VIN码/车架号/扫VIN码标签比库位标签更近时，库位标签
+          // 不误伤 VIN 行（含红框区）；大容器中心不可靠，不判。
           function labelBandMatch(target){
             var out = {nonVin: false, scanVin: false};
             var tr = target && target.getBoundingClientRect
               ? target.getBoundingClientRect() : null;
-            if (!tr || tr.height <= 0) return out;
+            if (!tr || tr.height <= 0 || tr.height > 80) return out;
             var centerY = (tr.top + tr.bottom) / 2;
-            var words = ['目的库区','目的库道','目的库位','电检库位',
-                         '库区','库道','库位','扫VIN码'];
+            var nonVinWords = ['目的库区','目的库道','目的库位','电检库位',
+                               '库区','库道','库位'];
+            var vinWords = ['VIN码','车架号','VIN'];
+            var bestNon = 1e9, bestScan = 1e9, bestVin = 1e9;
             var els = document.querySelectorAll('div, span, label, p');
             for (var i = 0; i < els.length; i++) {
               var lt = ((els[i].textContent || '') + '')
                 .replace(/\\s+/g, '').replace(/^\\*/, '').replace(/[:：]$/, '');
-              if (words.indexOf(lt) < 0) continue;
+              var kind = 0;
+              if (lt === '扫VIN码') kind = 2;
+              else if (nonVinWords.indexOf(lt) >= 0) kind = 1;
+              else if (vinWords.indexOf(lt.toUpperCase()) >= 0) kind = 3;
+              if (!kind) continue;
               var lr = els[i].getBoundingClientRect();
-              if (lr.height > 0
-                  && Math.abs((lr.top + lr.bottom) / 2 - centerY) < 24) {
-                if (lt === '扫VIN码') out.scanVin = true; else out.nonVin = true;
-              }
+              if (lr.height <= 0) continue;
+              var dist = Math.abs((lr.top + lr.bottom) / 2 - centerY);
+              if (kind === 1 && dist < bestNon) bestNon = dist;
+              if (kind === 2 && dist < bestScan) bestScan = dist;
+              if (kind === 3 && dist < bestVin) bestVin = dist;
             }
+            out.nonVin = bestNon < 24 && bestNon <= bestVin && bestNon <= bestScan;
+            out.scanVin = bestScan < 24 && bestScan <= bestNon;
             return out;
           }
           // 事件委托挂 document（capture）：不绑单个元素，
@@ -750,12 +948,16 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 占位 div/容器时找同行真实 input 填（中心距 <24，VIN 框优先）。
           function realInputFor(el, y){
             if (!el) return null;
-            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return el;
+            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+              return isNonVinInput(el) ? null : el;
+            }
             function pick(inputs){
               var best = null, bestScore = null;
               for (var i = 0; i < inputs.length; i++) {
                 var inp = inputs[i];
                 if (inp.disabled) continue;
+                // 库位类框永不作回填目标，容器里只有库位框时返回空。
+                if (isNonVinInput(inp)) continue;
                 var r = inp.getBoundingClientRect();
                 if (r.height <= 0) continue;
                 var diff = (typeof y === 'number')
@@ -781,24 +983,103 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return null;
           }
-          function pageVin(){
-            var m = ((document.body && document.body.innerText) || '')
-              .toUpperCase().match(/[A-HJ-NPR-Z0-9]{17}/);
-            return m ? m[0] : '';
+          // VIN 第 9 位校验位（权重法，与原生 OCR 同规则）。
+          function vinCheckOk(v){
+            var map = {A:1,B:2,C:3,D:4,E:5,F:6,G:7,H:8,J:1,K:2,L:3,M:4,
+                       N:5,P:7,R:9,S:2,T:3,U:4,V:5,W:6,X:7,Y:8,Z:9};
+            var weights = [8,7,6,5,4,3,2,10,0,9,8,7,6,5,4,3,2];
+            if (!v || v.length !== 17) return false;
+            var sum = 0;
+            for (var i = 0; i < 17; i++) {
+              var ch = v.charAt(i);
+              var val = (ch >= '0' && ch <= '9') ? (ch.charCodeAt(0) - 48) : map[ch];
+              if (val === undefined) return false;
+              sum += val * weights[i];
+            }
+            var rem = sum % 11;
+            return v.charAt(8) === (rem === 10 ? 'X' : String(rem));
           }
+          // 文本里的 17 位候选：按字母数字串整段切分，串长恰 17
+          // 才算（前后必为非字母数字边界，长串里截一段不算），
+          // 字符集无 I/O/Q。
+          function vinTokens(text){
+            var toks = ((text || '') + '').toUpperCase().match(/[A-Z0-9]+/g) || [];
+            var out = [];
+            for (var i = 0; i < toks.length; i++) {
+              if (toks[i].length === 17 && /^[A-HJ-NPR-Z0-9]{17}$/.test(toks[i])) {
+                out.push(toks[i]);
+              }
+            }
+            return out;
+          }
+          // 当前页车辆 VIN，点按时现算、与当前页面绑定：
+          // 返回有效 VIN / ''（页上无候选，可用上次扫描）/
+          // null（多车或候选校验不过：不乱填，也不拿上次扫描顶替）。
+          // 全页只有一个校验通过的 VIN 才直接认；多个不同 VIN
+          // （列表页多车）只认明确标注 VIN码/车架号 附近的，
+          // 标注的也有多个不同 VIN 时返回 null。
+          function pageVin(){
+            var toks = vinTokens((document.body && document.body.innerText) || '');
+            if (!toks.length) return '';
+            var valid = {}, validList = [];
+            for (var i = 0; i < toks.length; i++) {
+              if (vinCheckOk(toks[i]) && !valid[toks[i]]) {
+                valid[toks[i]] = true; validList.push(toks[i]);
+              }
+            }
+            if (validList.length === 1) return validList[0];
+            if (!validList.length) return null;
+            var labeled = {}, labeledList = [];
+            var els = document.querySelectorAll('div, span, p, td, th, li, label');
+            for (var j = 0; j < els.length; j++) {
+              var txt = ((els[j].innerText || '') + '').trim();
+              if (!txt || txt.length > 100) continue;
+              var ltoks = vinTokens(txt);
+              if (!ltoks.length) continue;
+              // 去掉 VIN 本身后看标注：请输入VIN/扫VIN码 是输入行
+              // 提示，不算车辆标注；VIN码/车架号/VIN：才算。
+              var rest = txt.toUpperCase().replace(/[A-Z0-9]{17}/g, ' ');
+              var hasLabel = rest.indexOf('车架号') >= 0
+                || /VIN\\s*码/.test(rest) || /VIN\\s*[:：]/.test(rest)
+                || /(^|[\\s:：])VIN([\\s:：]|$)/.test(rest);
+              var onlyHint = /请输入\\s*VIN/.test(rest) || /扫\\s*VIN\\s*码/.test(rest);
+              if (!hasLabel || (onlyHint && rest.indexOf('车架号') < 0
+                  && !/VIN\\s*码/.test(rest) && !/VIN\\s*[:：]/.test(rest))) continue;
+              for (var k = 0; k < ltoks.length; k++) {
+                if (vinCheckOk(ltoks[k]) && !labeled[ltoks[k]]) {
+                  labeled[ltoks[k]] = true; labeledList.push(ltoks[k]);
+                }
+              }
+            }
+            if (labeledList.length === 1) return labeledList[0];
+            return null;
+          }
+          function normVal(s){
+            return ((s || '') + '').replace(/\\s+/g, '').toUpperCase();
+          }
+          // 去重只在框里仍是该 VIN 时成立：页面/用户已清空或改掉，
+          // 再点应重新填，不被去重挡住。
           function isDuplicateAutoFill(inp, v){
             return window.__vwmsLastAutoFillEl === inp
               && window.__vwmsLastAutoFillVin === v
+              && normVal(inp.value) === normVal(v)
               && Date.now() - window.__vwmsLastAutoFillAt < 3000;
           }
-          // 真实编辑插入；成功才登记去重（带元素标识）并返回 true，
-          // 失败不登记，同一次点按的后续事件可重试。
+          // 真实编辑插入；尝试成败都登记（失败同一次点按不反复
+          // insertText），成功另登记去重。程序聚焦打标记，软抑制
+          // focusin 拦截不误伤本次填入自己的 focus。
           function fillInto(inp, v){
+            window.__vwmsLastFillAttemptAt = Date.now();
+            window.__vwmsLastFillAttemptVin = v;
+            window.__vwmsLastFillAttemptEl = inp;
+            window.__vwmsLastFillAttemptOk = false;
+            window.__vwmsProgramFocus = true;
             try { inp.focus(); } catch(err) {}
+            window.__vwmsProgramFocus = false;
             var ok = false;
             try { inp.select(); } catch(err) {}
             try { ok = document.execCommand('insertText', false, v); } catch(err) {}
-            if (!ok || inp.value !== v) {
+            if (!ok || normVal(inp.value) !== normVal(v)) {
               var proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
               var setter = Object.getOwnPropertyDescriptor(proto, 'value');
               if (inp._valueTracker) { try { inp._valueTracker.setValue(''); } catch(err) {} }
@@ -806,7 +1087,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               try { inp.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:v})); }
               catch(err) { inp.dispatchEvent(new Event('input', {bubbles:true})); }
             }
-            var filled = (inp.value === v);
+            var filled = (normVal(inp.value) === normVal(v));
+            window.__vwmsLastFillAttemptOk = filled;
             // uni-input 组件层事件（detail.value）
             var cur = inp.parentElement;
             for (var d = 0; d < 4 && cur; d++) {
@@ -836,11 +1118,20 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             } catch(err) { clearAwaiting(); }
             return true;
           }
+          // 确认/提交/保存等动作按钮：合成点击（自动点确认）与
+          // 硬抑制窗口内的真实点按都放行，不被 VIN 行拦截误伤。
+          function isActionButton(target){
+            var cur = target;
+            for (var depth = 0; depth < 4 && cur; depth++) {
+              var txt = ((cur.innerText || cur.textContent || cur.value || '') + '')
+                .replace(/\\s+/g, '');
+              if (['确认','提交','保存','登录','登陆','查询','取消'].indexOf(txt) >= 0) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
           function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
-            // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
-            // 不是用户点按，永不触发扫码。
-            if (e && !e.isTrusted) return false;
             // touchstart/touchend 没有 clientX，坐标在 touches 里，
             // 不取出来左边点按会被误判成红框区激活扫码。
             var cx = null, cy = null;
@@ -851,20 +1142,42 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 if (tch) { cx = tch.clientX; cy = tch.clientY; }
               }
             }
-            if (Date.now() < window.__vwmsVinTapHardSuppressUntil) {
-              var hel = findVinInput(target, cx, cy);
-              if (hel || labelBandMatch(target).scanVin) {
-                if (e) { e.preventDefault(); e.stopPropagation(); }
-                try { if (hel) hel.blur(); } catch(err) {}
-                return true;
+            // 合成/程序事件（isTrusted=false）永不触发扫码/填入；
+            // 软抑制窗口内落在 VIN 行的合成点击还要拦下传播，
+            // 防回填后网页靠合成点击/自动聚焦重开它自己的慢扫码。
+            // 窗口外合成事件放行（自动点「确认」等不受影响）。
+            if (e && !e.isTrusted) {
+              if (Date.now() < window.__vwmsVinTapSuppressUntil
+                  && !isActionButton(target)) {
+                // 只拦落在 VIN 框本身/占位/扫VIN码行/红框图标区
+                // 的合成点击；同表单其它元素（确认按钮等）放行。
+                var tappedSyn = tappedInput(target);
+                var sel = (tappedSyn && isVinInput(tappedSyn)) ? tappedSyn : null;
+                if (!sel && typeof cx === 'number') {
+                  var fel = findVinInput(target, cx, cy);
+                  var fr = fel && fel.getBoundingClientRect
+                    ? fel.getBoundingClientRect() : null;
+                  if (fr && fr.width > 0
+                      && cx >= fr.left + fr.width * 0.72 && cx <= fr.right + 64) sel = fel;
+                }
+                if (sel || labelBandMatch(target).scanVin) {
+                  e.preventDefault(); e.stopPropagation();
+                  try { if (sel && sel.blur) sel.blur(); } catch(err) {}
+                  return true;
+                }
               }
               return false;
             }
-            // 抑制窗口内的 focusin 是填入时 target.focus() 或页面
-            // 自动聚焦触发的：失焦防键盘弹出，不重开扫码。
-            if (!e && Date.now() < window.__vwmsVinTapSuppressUntil) {
-              var fel = findVinInput(target, null, null);
-              if (fel) { try { fel.blur(); } catch(err) {} return true; }
+            // 硬抑制只剩约 450ms 挡关闭动画杂散点按；真实点按
+            // 过后立即走正常红框扫码/左点填入，不再数秒无反应。
+            if (Date.now() < window.__vwmsVinTapHardSuppressUntil
+                && !isActionButton(target)) {
+              var hel = findVinInput(target, cx, cy);
+              if (hel || labelBandMatch(target).scanVin) {
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                try { if (hel && hel.blur) hel.blur(); } catch(err) {}
+                return true;
+              }
               return false;
             }
             // 点到非 VIN 输入框（目的库区/库道/库位/电检库位等）直接
@@ -872,7 +1185,6 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var tapped = tappedInput(target);
             if (tapped && !isVinInput(tapped)) return false;
             var bands = labelBandMatch(target);
-            if (bands.nonVin) return false;
             var el = findVinInput(target, cx, cy);
             // 占位文字兜底：右侧图标/占位 div 与输入框不在同一容器时，
             // 按同水平带 ±10 内有 VIN 查询框文字认定 VIN 行。
@@ -883,6 +1195,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 var ctxt = ((cand[ci].textContent || '') + '').replace(/\\s+/g, '');
                 var cph = ((cand[ci].getAttribute && cand[ci].getAttribute('placeholder')) || '');
                 if (ctxt.indexOf('请输入VIN') < 0 && cph.indexOf('VIN') < 0) continue;
+                if (hasNonVinHint(ctxt) || hasNonVinHint(cph)) continue;
                 var cr = cand[ci].getBoundingClientRect();
                 if (cr.height > 0 && cr.height <= 100
                     && cy >= cr.top - 10 && cy <= cr.bottom + 10
@@ -892,8 +1205,19 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
             }
             if (!el && !bands.scanVin) return false;
+            // 库位标签同带只在点按不在 VIN 框范围内时才放行；
+            // 点在 VIN 框（含右 28% 红框）上不被相邻库位行误伤。
+            if (bands.nonVin) {
+              var elRect = el && el.getBoundingClientRect
+                ? el.getBoundingClientRect() : null;
+              var tapInVinBox = !!elRect && typeof cx === 'number'
+                && typeof cy === 'number'
+                && cy >= elRect.top - 10 && cy <= elRect.bottom + 10
+                && cx >= elRect.left - 160 && cx <= elRect.right + 64;
+              if (!tapInVinBox) return false;
+            }
             var inp = el ? realInputFor(el, cy) : realInputFor(target, cy);
-            if (bands.scanVin && tapped
+            if (bands.scanVin && tapped && !isNonVinInput(tapped)
                 && (tapped.tagName === 'INPUT' || tapped.tagName === 'TEXTAREA')) {
               inp = tapped;
             }
@@ -919,8 +1243,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 点进输入框左侧：自动输入车架号（当前页 VIN 优先于
             // 上次扫描），不开扫码、不弹键盘。无真实输入框或无 VIN
             // 可填时放行不吞点击（手动输入/网页原流程）。
-            if (!inp) return false;
-            var fillVin = pageVin() || window.__vwmsLastVin || '';
+            if (!inp || isNonVinInput(inp)) return false;
+            // 当前页优先：pageVin 返回 null 表示多车/校验不过，
+            // 不填、也不拿上次扫描的车顶替，放行手动/红框扫码；
+            // 返回 ''（页上无车）才用上次扫描 VIN。
+            var pv = pageVin();
+            if (pv === null) return false;
+            var fillVin = pv || window.__vwmsLastVin || '';
             if (!fillVin) return false;
             var now = Date.now();
             // skipNext 消费后同一次点按的后续事件（click 等）一并放行。
@@ -933,9 +1262,26 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
               window.__vwmsSkipNextUntil = 0; // 10 秒过期作废
             }
+            // 去重命中不吞点：同一次点按的后续事件（填入后约
+            // 900ms 内）才拦下防键盘弹出；之后用户再点是想手动
+            // 编辑/查看，放行不拦截。
+            if (isDuplicateAutoFill(inp, fillVin)) {
+              if (now - window.__vwmsLastAutoFillAt < 900) {
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                return true;
+              }
+              return false;
+            }
+            // 刚失败过的同框同 VIN（同一次点按的后续事件）不反复
+            // insertText，放行手动输入；约 1.2 秒后新点按可重试。
+            if (window.__vwmsLastFillAttemptEl === inp
+                && window.__vwmsLastFillAttemptVin === fillVin
+                && !window.__vwmsLastFillAttemptOk
+                && now - window.__vwmsLastFillAttemptAt < 1200) {
+              return false;
+            }
             if (e) { e.preventDefault(); e.stopPropagation(); }
-            // 一次点按派发多个事件：同元素同 VIN 3 秒内只填一次。
-            if (!isDuplicateAutoFill(inp, fillVin)) fillInto(inp, fillVin);
+            fillInto(inp, fillVin);
             return true;
           }
           ['pointerdown', 'touchstart', 'click', 'touchend', 'mouseup'].forEach(function(type){
@@ -943,6 +1289,19 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               handle(e.target, e);
             }, true);
           });
+          // 软抑制窗口内的程序自动聚焦（isTrusted=false 且非本次
+          // 回填自己的 focus）：拦下传播并失焦，防页面 focus 处理
+          // 重开网页慢扫码/弹键盘。真实点按聚焦放行。
+          document.addEventListener('focusin', function(e){
+            if (!window.__vwmsVinTapScanEnabled) return;
+            if (e.isTrusted || window.__vwmsProgramFocus) return;
+            if (Date.now() >= window.__vwmsVinTapSuppressUntil) return;
+            var fel = findVinInput(e.target, null, null);
+            if (fel) {
+              e.preventDefault(); e.stopPropagation();
+              try { if (fel.blur) fel.blur(); } catch(err) {}
+            }
+          }, true);
         })();
         """
     }
@@ -957,8 +1316,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     func handleVinTapScanRequest() {
         guard vinTapScanEnabled else { return }
         let now = Date()
-        // 原生抑制门：识别填入后窗口内网页请求一律忽略（页面跳转丢
-        // JS 抑制、自动聚焦误发请求都挡住）；悬浮扫码按钮不走这里。
+        // 原生硬抑制门只挡关闭动画杂散点按（约 0.45 秒）；软抑制
+        // 不挡真实红框点按。悬浮扫码按钮不走这里。
         if let until = vinTapSuppressUntil, now < until { return }
         if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
         lastVinTapScanAt = now
@@ -966,31 +1325,47 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         onRequestScan?()
     }
 
-    /// 扫码成功：清等待标记并开抑制窗口，填入的程序 focus/确认点击
-    /// 不重开扫码；真实点 VIN 框仍可立即扫下一辆。
+    /// 扫码成功：硬抑制约 0.45 秒挡关闭动画杂散点按，软抑制
+    /// 8 秒挡程序 focus/合成点击重开网页慢扫码；真实点 VIN 框
+    /// 硬抑制过后立即放行扫下一辆。
     func scanCompleted() {
         vinTapScanActive = false
         lastVinTapScanAt = nil
-        vinTapSuppressUntil = Date().addingTimeInterval(1)
+        vinTapSuppressUntil = Date().addingTimeInterval(0.45)
+        vinTapSoftSuppressUntil = Date().addingTimeInterval(8)
         webView.evaluateJavaScript(
             "window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
             completionHandler: nil)
     }
 
-    /// 扫码取消：若是点 VIN 框触发的，下一次点框放行手动输入。
+    /// 扫码取消：若是点 VIN 框触发的，下一次点框放行手动输入；
+    /// 同时清扫码前聚焦标记，免得下次扫码填回旧框。
     func scanCancelled() {
         lastVinTapScanAt = nil
+        let clearMark = "document.querySelectorAll('[data-vwms-target]').forEach(function(e){e.removeAttribute('data-vwms-target');});"
         if vinTapScanActive {
             vinTapScanActive = false
             webView.evaluateJavaScript(
-                "window.__vwmsVinTapSkipNext && window.__vwmsVinTapSkipNext();",
+                clearMark + "window.__vwmsVinTapSkipNext && window.__vwmsVinTapSkipNext();",
                 completionHandler: nil)
             showToast("已取消，再点 VIN 框可手动输入")
         } else {
             webView.evaluateJavaScript(
-                "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
+                clearMark + "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
                 completionHandler: nil)
         }
+    }
+
+    /// 页面跳转/重载后 JS 抑制丢失：软抑制未到期时给新文档补上
+    /// （硬抑制只补剩余时间，不重新叠加，真实点按不受影响）。
+    func reapplyVinTapSuppress() {
+        guard let softUntil = vinTapSoftSuppressUntil else { return }
+        let softRemain = softUntil.timeIntervalSinceNow
+        guard softRemain > 0 else { return }
+        let hardRemain = max(0, vinTapSuppressUntil?.timeIntervalSinceNow ?? 0)
+        webView.evaluateJavaScript(
+            "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(\(Int(softRemain * 1000)), \(Int(hardRemain * 1000)));",
+            completionHandler: nil)
     }
 
     // MARK: 账号密码自动记录与填充
@@ -1015,12 +1390,22 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) { pw = inputs[i]; break; }
         }
         if (!pw) return null;
-        var user = null;
+        // 账号框：密码框之前、非验证码框；提示含账号/用户名优先，
+        // 否则取最后一个候选（验证码框不误认成账号）。
+        var user = null, userHinted = null;
         for (var j = 0; j < inputs.length; j++) {
           if (inputs[j] === pw) break;
           var t = (inputs[j].type || 'text').toLowerCase();
-          if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
+          if (['text','email','tel','number',''].indexOf(t) < 0) continue;
+          if (!visible(inputs[j]) || inputs[j].readOnly) continue;
+          var hint0 = ((inputs[j].placeholder || '') + ' ' + (inputs[j].name || '')
+            + ' ' + (inputs[j].id || '')).toLowerCase();
+          if (hint0.indexOf('验证码') >= 0 || hint0.indexOf('校验码') >= 0
+              || hint0.indexOf('captcha') >= 0) continue;
+          user = inputs[j];
+          if (/user|account|账号|帐号|用户名|工号/.test(hint0)) userHinted = inputs[j];
         }
+        if (userHinted) user = userHinted;
         if (!user) {
           for (var k = 0; k < inputs.length; k++) {
             if (inputs[k] === pw) continue;
@@ -1059,6 +1444,18 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
       document.addEventListener('keydown', function(e){
         if (e.key === 'Enter' && e.target && (e.target.type || '').toLowerCase() === 'password') send();
       }, true);
+      // 用户手动改账号/密码（真实输入事件）：打标记，自动填充/
+      // 自动登录不得再填已存密码或自动点登录劫持手动换号；
+      // 程序 setVal 派发的是合成事件，不打标记。进站内后清标记，
+      // 下次回登录页仍可自动登录。
+      document.addEventListener('input', function(e){
+        if (!e.isTrusted) return;
+        if (!document.querySelector('input[type="password"]')) return;
+        var f = fields();
+        if (f && (e.target === f.user || e.target === f.pw)) {
+          window.__hongxunManualLoginEdit = Date.now();
+        }
+      }, true);
       var lastReady = 0;
       var lastSentCred = '';
       // 去重键含密码哈希（不只长度）：同长度改了密码也会重新上报，
@@ -1092,6 +1489,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           for (var i = 0; i < names.length; i++) if (text.indexOf(names[i]) >= 0) n++;
           if (n >= 3) {
             lastInside = now;
+            window.__hongxunManualLoginEdit = 0;
             try { window.webkit.messageHandlers.hongxunCred.postMessage({type:'inside'}); } catch(e) {}
           }
         }
@@ -1244,7 +1642,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 自动填入账号密码；自动登录开时填入后自动点登录按钮。
     /// 护栏：有未填验证码只填不点并提示；检测可多次重试，但真正
     /// 点击登录间隔至少 8 秒、本次启动最多 3 次（防密码失效反复
-    /// 提交锁账号）；框里是手动输入的其它账号时不覆盖不点。
+    /// 提交锁账号）；手动改过账号/密码或账号与已存不一致时
+    /// 不填已存密码、不自动点（不劫持手动换号）。
     func autoFillCredential() {
         guard autoFillEnabled, let credential = HongXunCredentialStore.load() else { return }
         let now = Date()
@@ -1302,7 +1701,11 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           function loginButton(doc){
             var els = doc.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button], div, span');
-            var contains = null;
+            var exact = null, contains = null;
+            function area(el){
+              var r = el.getBoundingClientRect();
+              return r.width * r.height;
+            }
             for (var i = 0; i < els.length; i++) {
               var el = els[i];
               if (!visible(el)) continue;
@@ -1311,14 +1714,14 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               var text = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '')
                 .split(' ').join('').split('\\t').join('').split('\\n').join('').toLowerCase();
               if (['登录','登陆','立即登录','signin','login'].indexOf(text) >= 0) {
-                if (!contains || el.getBoundingClientRect().width * el.getBoundingClientRect().height
-                    < contains.getBoundingClientRect().width * contains.getBoundingClientRect().height) contains = el;
+                if (!exact || area(el) < area(exact)) exact = el;
                 continue;
               }
-              if (!contains && (text.indexOf('登录') >= 0 || text.indexOf('登陆') >= 0
-                  || text.indexOf('signin') >= 0)) contains = el;
+              if ((text.indexOf('登录') >= 0 || text.indexOf('登陆') >= 0
+                  || text.indexOf('signin') >= 0)
+                  && (!contains || area(el) < area(contains))) contains = el;
             }
-            return contains;
+            return exact || contains;
           }
           var all = docs(document, []);
           for (var d = 0; d < all.length; d++) {
@@ -1328,15 +1731,27 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i]) && !inputs[i].readOnly) { pw = inputs[i]; pwIndex = i; break; }
             }
             if (!pw) continue;
-            var user = null;
+            var user = null, userHinted = null;
             for (var j = 0; j < pwIndex; j++) {
               var t = (inputs[j].type || 'text').toLowerCase();
-              if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
+              if (['text','email','tel','number',''].indexOf(t) < 0) continue;
+              if (!visible(inputs[j]) || inputs[j].readOnly) continue;
+              var hint0 = ((inputs[j].placeholder || '') + ' ' + (inputs[j].name || '')
+                + ' ' + (inputs[j].id || '')).toLowerCase();
+              if (hint0.indexOf('验证码') >= 0 || hint0.indexOf('校验码') >= 0
+                  || hint0.indexOf('captcha') >= 0) continue;
+              user = inputs[j];
+              if (/user|account|账号|帐号|用户名|工号/.test(hint0)) userHinted = inputs[j];
             }
+            if (userHinted) user = userHinted;
             if (!user) continue;
-            // 框里已有手动输入的其它账号密码：不覆盖、不自动点。
-            if (pw.value && (pw.value !== vals[1]
-                || (user.value && user.value.trim() !== vals[0]))) return 'manual';
+            // 手动换号不劫持：用户已手动改过账号/密码（真实输入
+            // 标记），或框里账号与已存不一致（哪怕密码框还空着），
+            // 或密码与已存不一致——一律不填已存密码、不自动登录。
+            var docWin = all[d].defaultView || window;
+            if (window.__hongxunManualLoginEdit || docWin.__hongxunManualLoginEdit) return 'manual';
+            if (user.value && user.value.trim() !== vals[0]) return 'manual';
+            if (pw.value && pw.value !== vals[1]) return 'manual';
             if (!user.value) setVal(user, vals[0]);
             if (!pw.value) setVal(pw, vals[1]);
             if (!vals[2]) return 'filled';
@@ -1344,10 +1759,18 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (captcha && !captcha.value) return 'captcha';
             var nowMs = Date.now();
             if (window.__vwmsAutoLoginAt && nowMs - window.__vwmsAutoLoginAt < 8000) return 'throttled';
+            // 延迟点击前复核：这 350ms 内用户改了账号/密码，
+            // 立即放弃自动登录，不拿已存凭据顶替手动输入。
+            function stillSaved(){
+              return !window.__hongxunManualLoginEdit
+                && !docWin.__hongxunManualLoginEdit
+                && user.value.trim() === vals[0] && pw.value === vals[1];
+            }
             var btn = loginButton(all[d]);
             if (btn) {
               window.__vwmsAutoLoginAt = nowMs;
               setTimeout(function(){
+                if (!stillSaved()) return;
                 try {
                   var r = btn.getBoundingClientRect();
                   var x = r.left + r.width / 2, y = r.top + r.height / 2;
@@ -1378,6 +1801,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (pw.form) {
               window.__vwmsAutoLoginAt = nowMs;
               setTimeout(function(){
+                if (!stillSaved()) return;
                 try {
                   if (pw.form.requestSubmit) { pw.form.requestSubmit(); } else { pw.form.submit(); }
                 } catch(e) {}
@@ -1396,6 +1820,11 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             case "clicked", "submitted":
                 self.lastAutoLoginAttemptAt = Date()
                 self.autoLoginClickCount += 1
+                // 本次是已存账号自动登录：清掉此前捕获的待保存
+                // 凭据，免得进站内后把手动输错的账号密码存下来。
+                self.pendingCapturedCredential = nil
+                self.credentialSaveWatchTask?.cancel()
+                self.credentialSaveWatchTask = nil
             case "captcha":
                 let now = Date()
                 if self.lastCaptchaToastAt.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
@@ -1425,21 +1854,14 @@ extension HongXunWebViewModel: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         loadError = nil
         syncState()
+        reapplyVinTapSuppress()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.pageZoom = 1.0
         syncState()
         pushVinTapScanSetting()
-        // 页面跳转/重载后 JS 抑制丢失：原生抑制未到期时给新文档补上。
-        if let until = vinTapSuppressUntil {
-            let remain = until.timeIntervalSinceNow
-            if remain > 0 {
-                webView.evaluateJavaScript(
-                    "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(\(Int(remain * 1000)));",
-                    completionHandler: nil)
-            }
-        }
+        reapplyVinTapSuppress()
         scheduleAutoFillRetries()
         checkPendingCredentialSave()
     }
