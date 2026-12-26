@@ -18,6 +18,25 @@ final class RecordStore {
     /// 写操作用串行队列，保证顺序（records 数组以内存为准）
     private let queue = DispatchQueue(label: "qrscanner.recordstore", qos: .utility)
 
+    // 以下代次/墓碑只在 queue 内读写，条件写入在同一队列块里校验+落库，
+    // 与删除/清空严格串行，不存在校验完又被删除插队的窗口。
+    /// 破坏性代次：单条删除/清空/整表替换 +1。导入写库前校验，
+    /// 期间删过/清过就不能按旧快照把记录写回来复活。
+    private var destructiveGeneration = 0
+    /// 清空代次：清空全部/整表替换 +1。旧数据迁移校验，
+    /// 清空后迁移不能把已清空的旧记录写回来。
+    private var clearGeneration = 0
+    /// 本次运行删过的记录 id：迁移合并时过滤，不复活刚删掉的记录
+    private var deletedRecordIDs: Set<UUID> = []
+
+    /// 条件批量写入结果：代次已变（期间删除/清空）与真写库失败要分开，
+    /// 前者可按新快照重试，后者重试也没用
+    enum ConditionalWriteResult {
+        case written
+        case generationChanged
+        case failed
+    }
+
     private init() {
         openDatabase()
     }
@@ -73,6 +92,18 @@ final class RecordStore {
         queue.sync { self.allRecordsSync() }
     }
 
+    /// 当前破坏性/清空代次快照（导入、迁移发起时记下，写库时校验）
+    func generationSnapshot() -> (destructive: Int, clear: Int) {
+        queue.sync { (self.destructiveGeneration, self.clearGeneration) }
+    }
+
+    /// 全表 + 代次原子快照：启动读库与代次必须同刻，否则代次校验对不上快照
+    func allRecordsWithGenerations() -> (records: [ScanRecord], destructive: Int, clear: Int) {
+        queue.sync {
+            (self.allRecordsSync(), self.destructiveGeneration, self.clearGeneration)
+        }
+    }
+
     private func allRecordsSync() -> [ScanRecord] {
         guard let db else { return [] }
         var result: [ScanRecord] = []
@@ -107,9 +138,11 @@ final class RecordStore {
     }
 
     @discardableResult
-    func insertSync(_ record: ScanRecord) -> Bool {
+    func insertSync(_ record: ScanRecord, orIgnore: Bool = false) -> Bool {
         guard let db else { return false }
-        let sql = "INSERT OR REPLACE INTO records(id, content, ts, source, symbology, direction) VALUES(?,?,?,?,?,?);"
+        let sql = orIgnore
+            ? "INSERT OR IGNORE INTO records(id, content, ts, source, symbology, direction) VALUES(?,?,?,?,?,?);"
+            : "INSERT OR REPLACE INTO records(id, content, ts, source, symbology, direction) VALUES(?,?,?,?,?,?);"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
@@ -130,20 +163,50 @@ final class RecordStore {
     /// 几千条导入时主线程/写队列都不会被拖住
     func insertBatch(_ records: [ScanRecord]) {
         guard !records.isEmpty else { return }
+        queue.sync { _ = self.insertBatchSync(records, orIgnore: false) }
+    }
+
+    /// 导入条件批量插入：破坏性代次与发起时一致才写（校验与写库同一队列块，
+    /// 与删除/清空串行）。期间删过/清过返回 generationChanged，
+    /// 调用方按新快照重试或放弃，绝不按旧快照复活已删/已清空记录。
+    func insertBatch(_ records: [ScanRecord],
+                     ifDestructiveGeneration expected: Int) -> ConditionalWriteResult {
         queue.sync {
-            guard self.db != nil else { return }
-            guard self.execOK("BEGIN IMMEDIATE;") else { return }
-            var ok = true
-            for record in records where ok {
-                ok = self.insertSync(record)
-            }
-            if ok {
-                ok = self.execOK("COMMIT;")
-            }
-            if !ok {
-                self.exec("ROLLBACK;")
-            }
+            guard self.destructiveGeneration == expected else { return .generationChanged }
+            if records.isEmpty { return .written }
+            return self.insertBatchSync(records, orIgnore: false) ? .written : .failed
         }
+    }
+
+    /// 旧数据迁移合并：不用整表替换（会删掉迁移期间新扫/导入的记录），
+    /// 改 OR IGNORE 合并进现有表，新记录原样保留、已有行不被旧数据覆盖；
+    /// 清空代次已变（启动后清过全部）整批放弃，不复活已清空记录；
+    /// 本次运行删过的 id 过滤掉。校验与写库同一队列块，与清空串行。
+    func mergeLegacyRecords(_ records: [ScanRecord],
+                            ifClearGeneration expected: Int) -> ConditionalWriteResult {
+        queue.sync {
+            guard self.clearGeneration == expected else { return .generationChanged }
+            let filtered = records.filter { !self.deletedRecordIDs.contains($0.id) }
+            if filtered.isEmpty { return .written }
+            return self.insertBatchSync(filtered, orIgnore: true) ? .written : .failed
+        }
+    }
+
+    /// 批量插入事务本体（须已在 queue 内）
+    private func insertBatchSync(_ records: [ScanRecord], orIgnore: Bool) -> Bool {
+        guard db != nil else { return false }
+        guard execOK("BEGIN IMMEDIATE;") else { return false }
+        var ok = true
+        for record in records where ok {
+            ok = insertSync(record, orIgnore: orIgnore)
+        }
+        if ok {
+            ok = execOK("COMMIT;")
+        }
+        if !ok {
+            exec("ROLLBACK;")
+        }
+        return ok
     }
 
     func updateDirection(id: UUID, direction: ScanRecord.VINDirection?) {
@@ -165,6 +228,9 @@ final class RecordStore {
 
     func delete(id: UUID) {
         queue.sync {
+            // 先记代次/墓碑再删行：在途导入/迁移的条件写入从此校验不过或被过滤
+            self.destructiveGeneration += 1
+            self.deletedRecordIDs.insert(id)
             guard let db = self.db else { return }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "DELETE FROM records WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return }
@@ -175,7 +241,12 @@ final class RecordStore {
     }
 
     func deleteAll() {
-        queue.sync { self.exec("DELETE FROM records;") }
+        queue.sync {
+            // 清空代次 +1：在途迁移/导入的条件写入整批作废，不复活已清空记录
+            self.destructiveGeneration += 1
+            self.clearGeneration += 1
+            self.exec("DELETE FROM records;")
+        }
     }
 
     /// 整表替换（首次从 UserDefaults 迁移、或从备份恢复时用）
@@ -183,6 +254,9 @@ final class RecordStore {
     /// 不检查返回值，中途失败也不会回滚，可能留下半张表。
     func replaceAll(_ records: [ScanRecord]) {
         queue.sync {
+            // 整表替换同样作废在途导入/迁移的条件写入
+            self.destructiveGeneration += 1
+            self.clearGeneration += 1
             guard self.db != nil else { return }
             guard self.execOK("BEGIN IMMEDIATE;") else { return }
             var ok = self.execOK("DELETE FROM records;")
