@@ -1,2 +1,2 @@
-CFBundleDisplayName = "上汽仓储";
+CFBundleDisplayName = "仓储工作台";
 NSCameraUsageDescription = "扫描车架号和条码，快速填入查询、入库、出库页面。";
