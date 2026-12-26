@@ -720,6 +720,16 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           window.__vwmsLastFillAttemptVin = window.__vwmsLastFillAttemptVin || '';
           window.__vwmsLastFillAttemptEl = window.__vwmsLastFillAttemptEl || null;
           window.__vwmsLastFillAttemptOk = !!window.__vwmsLastFillAttemptOk;
+          // 键盘弹出时网页把页面上滚露出输入框，顶栏被状态栏挡住；
+          // 聚焦后持续把窗口滚动复位（只复位滚动，不触发自动填）。
+          document.addEventListener('focusin', function(){
+            var n = 0;
+            var t = setInterval(function(){
+              try { window.scrollTo(0, 0); } catch(e) {}
+              try { document.documentElement.scrollTop = 0; document.body.scrollTop = 0; } catch(e) {}
+              if (++n > 20) clearInterval(t);
+            }, 50);
+          }, true);
           var awaitingTimer = null;
           function setAwaiting(){
             window.__vwmsVinTapAwaiting = true;
