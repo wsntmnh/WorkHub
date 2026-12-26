@@ -1074,7 +1074,6 @@ struct YuDiaoBiaoSettingsView: View {
 }
 
 struct YuDiaoBiaoContentView: View {
-    var onHome: () -> Void = {}
     @StateObject private var model = YuDiaoBiaoWebViewModel()
     @State private var showDiagnose = false
     @State private var diagnoseText = ""
