@@ -1544,7 +1544,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     private func startCredentialSaveWatch() {
         credentialSaveWatchTask?.cancel()
         let watched = pendingCapturedCredential
-        credentialSaveWatchTask = Task { @MainActor [weak self] in
+        credentialSaveWatchTask = Task { [weak self] in
             // 登录跳转/SPA 渲染需要时间：约 28 秒内反复检测站内标记。
             for _ in 0..<40 {
                 try? await Task.sleep(nanoseconds: 700_000_000)
@@ -1566,14 +1566,14 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 页面加载完成/回到前台时也补检一次待保存账号。
     func checkPendingCredentialSave() {
         guard pendingCapturedCredential != nil else { return }
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             _ = await self?.checkPendingCredentialSaveOnce()
         }
     }
 
     /// 返回 true 表示待保存账号已处理完（已保存或已无需保存）。
     @discardableResult
-    private func checkPendingCredentialSaveOnce() async -> Bool {
+    @MainActor private func checkPendingCredentialSaveOnce() async -> Bool {
         guard let credential = pendingCapturedCredential else { return true }
         let js = """
         (function(){
@@ -1649,7 +1649,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 从后台回来都走这里，避免只检测一次错过登录框。
     func scheduleAutoFillRetries() {
         autoFillRetryTask?.cancel()
-        autoFillRetryTask = Task { @MainActor [weak self] in
+        autoFillRetryTask = Task { [weak self] in
             for delay in [0.0, 0.8, 1.2, 2.0, 3.0, 4.0] {
                 if delay > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -1666,7 +1666,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 点击登录间隔至少 8 秒、本次启动最多 3 次（防密码失效反复
     /// 提交锁账号）；手动改过账号/密码或账号与已存不一致时
     /// 不填已存密码、不自动点（不劫持手动换号）。
-    func autoFillCredential() {
+    @MainActor func autoFillCredential() {
         guard autoFillEnabled, let credential = HongXunCredentialStore.load() else { return }
         let now = Date()
         let mayAutoLogin = autoLoginEnabled && !autoLoginAttemptInFlight
