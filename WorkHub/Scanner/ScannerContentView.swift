@@ -14,7 +14,6 @@ import Combine
 import AVFoundation
 
 struct ScannerContentView: View {
-    var onHome: () -> Void = {}
     var topInset: CGFloat = 54
     /// 启动画面是否还在显示：期间不做任何识别
     @StateObject private var settings = SettingsManager.shared
@@ -48,9 +47,8 @@ struct ScannerContentView: View {
     @State private var showManualVINConfirm = false
     @State private var manualVINToConfirm = ""
 
-    // 镜头切换：后置档位列表、当前档位
+    // 镜头切换：后置档位列表
     @State private var lensTitles: [String] = []
-    @State private var selectedLensIndex = 0
 
     // 对焦方式：自动 / 手动（0 = 最近，1 = 无穷远）
     @State private var manualFocus = false
@@ -111,7 +109,7 @@ struct ScannerContentView: View {
             }, onPhotoCaptureFailed: { message in
                 handlePhotoCaptureFailed(message)
             }, controller: $scannerController,
-               lensTitles: $lensTitles, selectedLensIndex: $selectedLensIndex,
+               lensTitles: $lensTitles,
                scanRegion: $scanRegion,
                onZoomChanged: { value in zoom = value })
             .ignoresSafeArea()
@@ -1018,6 +1016,8 @@ struct ScannerContentView: View {
 
     // MARK: - 扫描结果处理
     private func handleScanResult(result: String, symbology: String, source: ScanRecord.ScanSource = .camera) {
+        // 已切走扫码模块的迟到结果：不入库、不复制、不拍照
+        guard ScannerModuleGate.shared.isActive else { return }
         // 上一单还没选完方向/看完预览时，新的扫描直接忽略，防止连拍顶掉预览
         if source == .camera, pendingDirectionRecordID != nil { return }
         scanThumb = nil
@@ -1340,6 +1340,11 @@ struct ScannerContentView: View {
             pendingRawPhoto = nil
             let metadata = scannerController?.lastPhotoMetadata ?? [:]
             let diagnostic = scannerController?.lastCaptureDiagnostic ?? ""
+            // 照片回来时已切走模块：不自动存相册（记录与复制在扫到时已完成）
+            guard ScannerModuleGate.shared.isActive else {
+                resumeScanningIfSafe()
+                return
+            }
             savePhotoToLibrary(image: image, metadata: metadata, diagnostic: diagnostic) { success, message in
                 if !success {
                     showCopyToast("已复制，照片保存失败\(message.map { "：\($0)" } ?? "")", unlockAfter: false)
@@ -1620,6 +1625,8 @@ struct ScannerContentView: View {
     }
 
     private func processImage(_ image: UIImage) {
+        // 记下发起时的模块代次：识别在后台跑，回调时切走过模块就整条作废
+        let generation = ScannerModuleGate.shared.generation
         guard let cgImage = image.cgImage else {
             showError(message: "无法读取图片")
             return
@@ -1655,6 +1662,7 @@ struct ScannerContentView: View {
             do {
                 try handler.perform([request])
                 DispatchQueue.main.async {
+                    guard ScannerModuleGate.shared.isCurrent(generation) else { return }
                     let observations = (request.results ?? [])
                         .filter { $0.payloadStringValue != nil }
                     // 一张图可能有多处码（货架、包装照常见）：优先取识别框面积最大的那个，
@@ -1670,11 +1678,12 @@ struct ScannerContentView: View {
                         let symbology = CodeSymbologyName.vision(result.symbology)
                         self.handleScanResult(result: payload, symbology: symbology, source: .photoLibrary)
                     } else {
-                        self.recognizeVIN(image: image, source: .photoLibrary)
+                        self.recognizeVIN(image: image, source: .photoLibrary, generation: generation)
                     }
                 }
             } catch {
                 DispatchQueue.main.async {
+                    guard ScannerModuleGate.shared.isCurrent(generation) else { return }
                     self.showError(message: "识别失败：\(error.localizedDescription)")
                 }
             }
@@ -1682,8 +1691,11 @@ struct ScannerContentView: View {
     }
 
     // MARK: - 车架号（钢印 / 铭牌）识别
-    private func recognizeVIN(image: UIImage, source: ScanRecord.ScanSource) {
+    private func recognizeVIN(image: UIImage, source: ScanRecord.ScanSource,
+                              generation: Int = ScannerModuleGate.shared.generation) {
         VINOCR.recognizeVin(in: image) { vin in
+            // OCR 回调时已切走模块：不入库、不复制、不弹提示
+            guard ScannerModuleGate.shared.isCurrent(generation) else { return }
             guard let vin else {
                 self.showError(message: source == .camera
                                ? "没识别到车架号，靠近一点、避开反光再试"
@@ -2723,9 +2735,8 @@ struct ScannerWrapperView: UIViewControllerRepresentable {
     var onPhotoCaptured: ((UIImage) -> Void)?
     var onPhotoCaptureFailed: ((String) -> Void)?
     @Binding var controller: QRScannerViewController?
-    /// 镜头列表（0.5x / 1x / 3x…）、当前选中档位
+    /// 镜头列表（0.5x / 1x / 3x…）
     @Binding var lensTitles: [String]
-    @Binding var selectedLensIndex: Int
     /// 取景框（视图坐标），相机层据此只在框内识别
     @Binding var scanRegion: CGRect
     var onZoomChanged: ((CGFloat) -> Void)?
@@ -2735,9 +2746,8 @@ struct ScannerWrapperView: UIViewControllerRepresentable {
         vc.onScan = onScan
         vc.onPhotoCaptured = onPhotoCaptured
         vc.onPhotoCaptureFailed = onPhotoCaptureFailed
-        vc.onLensesChanged = { titles, index in
+        vc.onLensesChanged = { titles, _ in
             lensTitles = titles
-            selectedLensIndex = index
         }
         vc.onZoomChanged = { value in
             onZoomChanged?(value)
