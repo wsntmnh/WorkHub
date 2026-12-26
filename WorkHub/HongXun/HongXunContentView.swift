@@ -1573,7 +1573,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
 
     /// 返回 true 表示待保存账号已处理完（已保存或已无需保存）。
     @discardableResult
-    @MainActor private func checkPendingCredentialSaveOnce() async -> Bool {
+    private func checkPendingCredentialSaveOnce() async -> Bool {
         guard let credential = pendingCapturedCredential else { return true }
         let js = """
         (function(){
@@ -1656,7 +1656,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 }
                 if Task.isCancelled { return }
                 guard let self else { return }
-                await self.autoFillCredential()
+                self.autoFillCredential()
             }
         }
     }
@@ -1666,7 +1666,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 点击登录间隔至少 8 秒、本次启动最多 3 次（防密码失效反复
     /// 提交锁账号）；手动改过账号/密码或账号与已存不一致时
     /// 不填已存密码、不自动点（不劫持手动换号）。
-    @MainActor func autoFillCredential() {
+    func autoFillCredential() {
         guard autoFillEnabled, let credential = HongXunCredentialStore.load() else { return }
         let now = Date()
         let mayAutoLogin = autoLoginEnabled && !autoLoginAttemptInFlight
@@ -2085,7 +2085,7 @@ extension HongXunWebViewModel: WKScriptMessageHandler {
                 self.lastAutoLoginAttemptAt = nil
                 self.checkPendingCredentialSave()
             } else if type == "loginReady" {
-                await self.autoFillCredential()
+                self.autoFillCredential()
             } else if type == "credential",
                       let username = body["username"] as? String,
                       let password = body["password"] as? String,
