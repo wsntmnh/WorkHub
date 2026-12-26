@@ -501,6 +501,8 @@ struct DataExportView: View {
     @State private var pendingImportData: Data?
     /// 备份导入进行中（后台解密/解析/写库）：按钮禁用并显示导入中，别让用户重复点
     @State private var isImportingBackup = false
+    /// 备份导出进行中（后台编码/加密）：按钮禁用，别让用户重复点
+    @State private var isExportingBackup = false
     /// 备份相关弹层统一走一个 sheet，挂在下面的导出按钮上：弹层必须有真实的行视图做宿主，
     /// 挂在 Group 上会被 List 拍平，点了只改状态、弹层一直出不来（之前“导入没反应”就是这个）
     private enum BackupSheet: Identifiable {
@@ -698,6 +700,9 @@ struct DataExportView: View {
         isImportingBackup = true
         DispatchQueue.global(qos: .userInitiated).async {
             let data = try? Data(contentsOf: url)
+            // DocumentPicker asCopy 给的是沙盒副本，读完立刻删，
+            // 明文备份不能留在临时目录里
+            try? FileManager.default.removeItem(at: url)
             DispatchQueue.main.async {
                 guard let data else {
                     isImportingBackup = false
@@ -747,14 +752,20 @@ struct DataExportView: View {
         showImportAlert = true
     }
 
-    /// 导出备份文件：生成加密备份，弹分享 / 保存
+    /// 导出备份文件：后台生成加密备份，好了再弹分享 / 保存；
+    /// 生成失败（没密码/加密失败）报错，不降级明文
     private func exportBackup() {
-        if let url = backup.makeBackupFile() {
-            backupSheet = .export(url)
-        } else {
-            importTitle = "备份失败"
-            importMessage = "备份文件生成失败，请稍后重试"
-            showImportAlert = true
+        guard !isExportingBackup else { return }
+        isExportingBackup = true
+        backup.makeBackupFileAsync { url in
+            isExportingBackup = false
+            if let url {
+                backupSheet = .export(url)
+            } else {
+                importTitle = "备份失败"
+                importMessage = "备份文件生成失败，请确认已设置备份密码后重试"
+                showImportAlert = true
+            }
         }
     }
 
@@ -1014,10 +1025,21 @@ struct DataExportView: View {
                         exportBackup()
                     }
                 } label: {
-                    Label("导出备份文件", systemImage: "square.and.arrow.up")
+                    if isExportingBackup {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在生成备份…")
+                        }
+                    } else {
+                        Label("导出备份文件", systemImage: "square.and.arrow.up")
+                    }
                 }
+                .disabled(isExportingBackup)
                 // 弹层挂在按钮这一真实行视图上：两个按钮共用同一个 backupSheet 状态，点哪个都能弹出来
-                .sheet(item: $backupSheet) { sheet in
+                // 弹层关闭后删掉临时目录里的备份文件，不留残留
+                .sheet(item: $backupSheet, onDismiss: {
+                    BackupFileManager.cleanupTempBackups()
+                }) { sheet in
                     switch sheet {
                     case .export(let url):
                         ExportPicker(url: url)
