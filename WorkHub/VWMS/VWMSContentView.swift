@@ -149,13 +149,16 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     private var vinTapScanActive = false
     private var lastVinTapScanAt: Date?
     /// 原生侧扫码抑制截止：识别填入后一段时间内网页 VIN 拦截请求一律忽略。
-    /// 抑制只存网页 JS 时页面跳转/重载就丢失（新文档 suppressUntil=0），
+    /// 抑制只存网页 JS 时页面跳转/重载就丢失（新文档硬抑制为 0），
     /// 页面自动聚焦 VIN 框即误判重开扫码——循环根因之一，故原生再加一道。
     private var vinTapSuppressUntil: Date?
     /// 下线扫描成功监听：每次扫码一个 token，新扫码/关开关使旧监听失效，
     /// 保证每次扫码最多自动进一次下线驳运。
     private var offlineScanToken = 0
     private var offlineFillSucceededToken: Int?
+    /// 本次填入成功时刻：同车重扫成功文案与 baseline 完全相同时，
+    /// 靠「填入后宽限期仍含本次后 6 位」判定本次成功（见监听）。
+    private var offlineFillSucceededAt: Date?
     private var offlineTransferWatchTask: Task<Void, Never>?
     /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
     /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
@@ -210,6 +213,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     private var autoLoginAttemptInFlight = false
     private var autoLoginClickCount = 0
     private var autoFillRetryTask: Task<Void, Never>?
+    /// 用户手动编辑过登录框的时刻：窗口内自动登录不填不点，
+    /// 不劫持手动换号（清空框想换号时不把保存账号塞回去）。
+    private var lastManualLoginEditAt: Date?
     private var lastCaptchaToastAt: Date?
 
     let webView: WKWebView
@@ -380,6 +386,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         offlineScanToken += 1
         let scanToken = offlineScanToken
         offlineFillSucceededToken = nil
+        offlineFillSucceededAt = nil
         offlineTransferWatchTask?.cancel()
         offlineTransferWatchTask = nil
         guard offlineScanToTransferEnabled else {
@@ -400,7 +407,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 return
             }
             let flow = flows[index]
-            fetchOfflineScanSnapshot(value: value, targetTitle: flow.scan) { [weak self] snapshot in
+            fetchOfflineScanSnapshot(value: value, targetTitle: flow.scan,
+                                     markOldSuccess: true) { [weak self] snapshot in
                 guard let self, self.offlineScanToken == scanToken else { return }
                 if snapshot?["title"] == flow.scan, snapshot?["hasVin"] == "1" {
                     let baseline = snapshot?["signature"] ?? ""
@@ -425,9 +433,11 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     private func fetchOfflineScanSnapshot(
         value: String,
         targetTitle: String = "下线扫描",
+        markOldSuccess: Bool = false,
         completion: @escaping ([String: String]?) -> Void
     ) {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value, targetTitle]),
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: [value, targetTitle, markOldSuccess ? "1" : ""]),
               let json = String(data: data, encoding: .utf8) else {
             completion(nil)
             return
@@ -437,6 +447,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var args = \(json);
           var value = (args[0] || '').toUpperCase();
           var targetTitle = args[1] || '';
+          var markOld = args[2] === '1';
           function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
           function visible(el){
             if (!el || !el.getBoundingClientRect) return false;
@@ -497,10 +508,32 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           for (var c = 0; c < successText.length; c++) {
             hash = ((hash << 5) - hash + successText.charCodeAt(c)) | 0;
           }
+          // 新出现信号：填入前给已有「扫描成功」最小元素打标记；
+          // 之后出现未标记的成功元素 = 本次新渲染的成功信息，
+          // 即使文案与旧的逐字相同（同车重扫）也算本次成功。
+          var hasNewSuccess = false;
+          var cand = document.querySelectorAll('div, span, p, li, td, section');
+          for (var m = 0; m < cand.length; m++) {
+            var el = cand[m];
+            var et = norm(el.innerText || el.textContent || '');
+            if (et.indexOf('扫描成功') < 0 || et.length > 240) continue;
+            var childHas = false;
+            for (var ch = 0; ch < el.children.length; ch++) {
+              if (norm(el.children[ch].innerText || el.children[ch].textContent || '')
+                    .indexOf('扫描成功') >= 0) { childHas = true; break; }
+            }
+            if (childHas || !visible(el)) continue;
+            if (markOld) {
+              try { el.setAttribute('data-vwms-old-success', '1'); } catch(e) {}
+            } else if (!el.getAttribute('data-vwms-old-success')) {
+              hasNewSuccess = true;
+            }
+          }
           return {
             title: title,
             hasVin: hasVin ? '1' : '0',
             hasSuccess: relevant.length ? '1' : '0',
+            hasNewSuccess: hasNewSuccess ? '1' : '0',
             hasValue: (value && successText.toUpperCase().indexOf(value) >= 0) ? '1' : '0',
             signature: relevant.length ? (String(hash) + ':' + successText.length) : ''
           };
@@ -522,10 +555,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         }
     }
 
-    /// 本次扫码填入后监听下线扫描成功信息：签名与填入前不同、且含
-    /// 本次后 6 位时，检测到立即自动进下线驳运（优先已记路由，
-    /// 否则快捷点击逻辑）。等填入/点确认流程结束后再跳，避免确认
-    /// 轮询误点下线驳运页的按钮。失败或无成功信息不跳。
+    /// 本次扫码填入后监听扫描成功信息，含本次后 6 位时自动进对应
+    /// 驳运。判定本次成功三路任一：签名与填入前不同（先消失再出现
+    /// 也算）；出现填入前未标记的新成功元素（同车重扫文案不变但
+    /// 重新渲染）；签名与 baseline 相同但本次填入已成功且过宽限期
+    /// 后成功信息仍在（页面不重渲染时靠填入时间兜底——旧信息在
+    /// 填入成功前/宽限期内绝不触发，填入失败监听会被取消）。
+    /// 等填入/点确认流程结束后再跳，避免确认轮询误点驳运页按钮。
     private func startOfflineTransferWatch(value: String, scanToken: Int,
                                            baseline: String,
                                            scanTitle: String = "下线扫描",
@@ -534,6 +570,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         offlineTransferWatchTask?.cancel()
         offlineTransferWatchTask = Task { @MainActor [weak self] in
             var sawSignatureChange = baseline.isEmpty
+            var sawNewSuccess = false
             for attempt in 0..<300 {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
                 if Task.isCancelled { return }
@@ -542,14 +579,25 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                       self.offlineScanToTransferEnabled else { return }
                 let snapshot = await self.offlineScanSnapshot(value: value, targetTitle: scanTitle)
                 if Task.isCancelled { return }
-                // 成功签名与填入前不同（含先消失再出现）才算本次成功，
-                // 页面留着的旧成功信息不误跳驳运。
                 if (snapshot?["signature"] ?? "") != baseline {
                     sawSignatureChange = true
                 }
+                if snapshot?["hasNewSuccess"] == "1" {
+                    sawNewSuccess = true
+                }
+                // 同文案兜底：baseline 非空且签名未变时，必须本次
+                // 填入已成功、且距填入成功 ≥2.8 秒（给页面处理/
+                // 报错时间），成功信息仍含本次后 6 位才算本次成功；
+                // 单是页面留着旧信息、或本次填入失败，都不跳。
+                let sameSignatureTimed = !baseline.isEmpty
+                    && (snapshot?["signature"] ?? "") == baseline
+                    && self.offlineFillSucceededToken == scanToken
+                    && (self.offlineFillSucceededAt.map {
+                            Date().timeIntervalSince($0) >= 2.8
+                        } ?? false)
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
-                      sawSignatureChange,
+                      sawSignatureChange || sawNewSuccess || sameSignatureTimed,
                       snapshot?["title"] == scanTitle,
                       snapshot?["hasSuccess"] == "1",
                       snapshot?["hasValue"] == "1",
@@ -766,7 +814,6 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             var proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
             var setter = Object.getOwnPropertyDescriptor(proto, 'value');
             if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
-            window.__vwmsLastVin = v;
           }
           target.dispatchEvent(new Event('input', {bubbles: true}));
           target.dispatchEvent(new Event('change', {bubbles: true}));
@@ -819,7 +866,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 // 填入完成后续抑制窗口：页面响应后自动聚焦 VIN 框
                 // （准备下一辆）不重开扫码，真实点按不受影响。
                 if code == "confirmed" || code == "filled" {
-                    self.vinTapSuppressUntil = Date().addingTimeInterval(2.5)
+                    // 真实点按尽快放行：原生抑制只挡扫码页关闭动画
+                    // 期间的延迟点按，0.8 秒足够，不叠加长窗口。
+                    self.vinTapSuppressUntil = Date().addingTimeInterval(0.8)
                     self.webView.evaluateJavaScript(
                         "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000);",
                         completionHandler: nil)
@@ -831,12 +880,14 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 case "confirmed":
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
+                        self.offlineFillSucceededAt = Date()
                     }
                     self.showToast("\(toastLabel) \(value) 并点确认")
                     onComplete?(true)
                 case "filled":
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
+                        self.offlineFillSucceededAt = Date()
                     }
                     self.showToast("\(toastLabel) \(value)")
                     onComplete?(true)
@@ -871,7 +922,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     func quickNavigate(parent: String, child: String,
                        viaParent: Bool = false,
                        completion: ((Bool) -> Void)? = nil) {
-        guard !isQuickNavigating else { return }
+        guard !isQuickNavigating else {
+            // 忙时不吞 completion：回调 false + 提示，调用方
+            // （驳运填入等）能走自己的兜底，不会一直等。
+            showToast("正在打开页面，请稍候再点")
+            completion?(false)
+            return
+        }
         isQuickNavigating = true
         showToast("正在打开\(child)…")
         let body = """
@@ -1204,7 +1261,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (arrived()) return 'ok';
           }
         }
-        var deadline = Date.now() + 10000;
+        var deadline = Date.now() + (viaParent ? 7000 : 10000);
         var backs = 0;
         var enteredParent = false;
         var visitedParent = false;
@@ -1212,6 +1269,14 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           if (viaParent && !visitedParent) {
             // 先真退到管理页：标题是父项且子项可见，才允许点子项。
             if (topTitleIs(parent) && findChild()) {
+              visitedParent = true;
+              enteredParent = true;
+            } else if (topTitleIs(parent)) {
+              // 已在管理页但找不到子项：只等短暂渲染（1.2 秒），
+              // 还没有就报 child-notfound，不反复点父项标题空转
+              // 到总超时。
+              var waitedChild = await waitForChild(1200);
+              if (!waitedChild) return 'child-notfound';
               visitedParent = true;
               enteredParent = true;
             } else if (findText(parent) && !hasVinInput() && !topTitleIs(child)) {
@@ -1333,7 +1398,6 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var allowUntil = 0;
           var awaiting = false;
           var awaitingTimer = null;
-          var suppressUntil = 0;
           var hardSuppressUntil = 0;
           function setAwaiting(){
             awaiting = true;
@@ -1353,15 +1417,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             clearAwaiting();
           };
           window.__vwmsVinTapReset = function(){ clearAwaiting(); };
-          // 填入抑制窗口：扫码填入后程序 focus/页面自动聚焦/合成点击
-          // 不得误判为用户点 VIN 框而重开扫码（循环）。真实点按不受影响。
+          // 填入抑制：合成事件（isTrusted=false）本就永不触发；
+          // 硬抑制只挡扫码页关闭动画期间落到网页的延迟点按，
+          // 封顶 600ms，真实 isTrusted 点按尽快放行，不再多处
+          // 叠加数秒窗口把用户点框扫下一辆挡住。ms 参数仅兼容旧调用。
           window.__vwmsVinTapSuppress = function(ms){
             skipNextUntil = 0;
-            suppressUntil = Date.now() + (ms || 5000);
-            // 硬抑制 2.5 秒：连真实指针事件也挡（扫码页关闭动画期间
-            // 落到网页的点按/延迟 click 曾绕过抑制重开扫码）；过后真实
-            // 用户再点 VIN 框正常开扫码。程序事件/focusin 挡满 suppressUntil。
-            hardSuppressUntil = Date.now() + 2500;
+            hardSuppressUntil = Date.now() + Math.min(ms || 600, 600);
             clearAwaiting();
           };
           function isVinInput(el){
@@ -1371,10 +1433,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             return ph.indexOf('VIN') >= 0;
           }
           // 事件委托挂 document（capture）：不绑单个元素，
-          // SPA 重渲染换掉输入框也不失效。点 VIN 输入框本身、
-          // 或它所在行容器（VIN 标签/扫码图标区域）都触发：
-          // 向上找高度不超过约 100px、内含 VIN 输入框的祖先行，
-          // 避免点页面其它区域误触发。
+          // SPA 重渲染换掉输入框也不失效。只认 VIN 输入框本身
+          // （含与框同尺寸的组件包裹层）和扫码图标区；同带内
+          // 框左缘以右的任何文字按钮（查询/确认等）不拦截、
+          // 不开扫码，VIN 标签/行容器空白处也不触发。
           function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
             // 库位/库区等非 VIN 输入框（及下拉）直接放行手动输入，
@@ -1390,57 +1452,57 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               rc = rc.parentElement;
             }
             if (/目的库|库区|库道|库位|请选择/.test(rowText)) return null;
-            // 点按位置不在 VIN 输入框同一水平带（上下各放宽 10px）
-            // 内时不触发扫码（目的库区/库道/库位等下方区域点按曾
-            // 误开扫码自动填入，带宽收紧减少误触）。
-            if (typeof y === 'number') {
-              var vinEls = document.querySelectorAll('input, textarea');
-              var inBand = false;
-              for (var vi2 = 0; vi2 < vinEls.length; vi2++) {
-                if (!isVinInput(vinEls[vi2])) continue;
-                var vr = vinEls[vi2].getBoundingClientRect();
-                if (y >= vr.top - 10 && y <= vr.bottom + 10) { inBand = true; break; }
-              }
-              if (!inBand) return null;
-            }
-            var cur = target;
-            for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
-              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-              if (r && r.height > 0 && r.height <= 100) {
-                var inputs = cur.querySelectorAll('input, textarea');
-                for (var i = 0; i < inputs.length; i++) {
-                  if (isVinInput(inputs[i])) return inputs[i];
-                }
-              }
-              cur = cur.parentElement;
-            }
-            // 网页原扫码图标（VIN 框右侧）：图标可能不在同一行容器内，
-            // 按「图标特征 + 与 VIN 输入框同一水平带」判定，拦截其点击
-            // （capture 阶段 preventDefault+stopPropagation，网页慢扫码
-            // 打不开），改开原生扫码页。
-            var iconish = false;
-            cur = target;
+            if (typeof x !== 'number' || typeof y !== 'number') return null;
+            // 图标特征（class/id/aria/title 含 scan 等）与清除类排除。
+            var iconish = false, clearish = false, cur = target;
             for (var d2 = 0; d2 < 4 && cur; d2++) {
               var hint = (((cur.className || '') + '') + ' ' + (cur.id || '') + ' '
                 + (cur.getAttribute && (cur.getAttribute('aria-label') || '')) + ' '
                 + (cur.getAttribute && (cur.getAttribute('title') || ''))).toLowerCase();
               if (hint.indexOf('scan') >= 0 || hint.indexOf('qrcode') >= 0
                   || hint.indexOf('qr-code') >= 0 || hint.indexOf('camera') >= 0
-                  || hint.indexOf('扫码') >= 0 || hint.indexOf('扫描') >= 0) {
-                iconish = true;
-                break;
-              }
+                  || hint.indexOf('扫码') >= 0 || hint.indexOf('扫描') >= 0) iconish = true;
+              if (hint.indexOf('clear') >= 0 || hint.indexOf('close') >= 0
+                  || hint.indexOf('delete') >= 0 || hint.indexOf('清除') >= 0) clearish = true;
               cur = cur.parentElement;
             }
+            // 文字按钮（查询/确认/搜索…）：同带框左缘以右也不开
+            // 扫码，放行网页原功能；扫码图标按钮除外。
+            var textualButton = false;
+            if (!iconish) {
+              cur = target;
+              for (var bd = 0; bd < 4 && cur; bd++) {
+                var role = cur.getAttribute && cur.getAttribute('role');
+                var type = ((cur.type || '') + '').toLowerCase();
+                if (cur.tagName === 'BUTTON' || cur.tagName === 'A'
+                    || role === 'button' || type === 'button' || type === 'submit') {
+                  var bt = ((cur.innerText || cur.value || '') + '')
+                    .replace(/[\s\u00a0\u3000]+/g, '');
+                  if (bt) { textualButton = true; break; }
+                }
+                cur = cur.parentElement;
+              }
+            }
+            if (textualButton || clearish) return null;
+            var tr = target && target.getBoundingClientRect
+              ? target.getBoundingClientRect() : null;
             var allInputs = document.querySelectorAll('input, textarea');
             for (var j = 0; j < allInputs.length; j++) {
               if (!isVinInput(allInputs[j])) continue;
               var ir = allInputs[j].getBoundingClientRect();
-              var sameBand = (typeof y === 'number')
-                && y >= ir.top - 10 && y <= ir.bottom + 10;
-              var rightSide = (typeof x === 'number') && x >= ir.left;
-              if (sameBand && (iconish || rightSide)) return allInputs[j];
-              if (iconish && sameBand) return allInputs[j];
+              // 点按须在 VIN 框同一水平带（上下各放宽 10px）。
+              if (y < ir.top - 10 || y > ir.bottom + 10) continue;
+              // 扫码图标区：带 scan 特征，或框右端内 48px /
+              // 框右外 64px 的图标位（文字按钮已在上面排除）。
+              if (iconish) return allInputs[j];
+              if (x >= ir.right - 48 && x <= ir.right + 64) return allInputs[j];
+              // 与 VIN 框同尺寸的组件包裹层盖住框时，点包裹层
+              // 等同点框本身（坐标须落在框内）。
+              if (tr && x >= ir.left && x <= ir.right
+                  && Math.abs(tr.left - ir.left) <= 8
+                  && Math.abs(tr.top - ir.top) <= 8
+                  && Math.abs(tr.width - ir.width) <= 16
+                  && Math.abs(tr.height - ir.height) <= 16) return allInputs[j];
             }
             return null;
           }
@@ -1455,7 +1517,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             }
             // 合成指针事件（自动点「确认」等程序派发，isTrusted=false）
             // 不是用户点按，永不触发扫码。
-            if (e && !e.isTrusted) return false;
+            if (!e || !e.isTrusted) return false;
             if (Date.now() < hardSuppressUntil) {
               var hel = findVinInput(target, ex, ey);
               if (hel) {
@@ -1463,14 +1525,6 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 try { hel.blur(); } catch(err) {}
                 return true;
               }
-              return false;
-            }
-            // 抑制窗口内的 focusin 是填入时 target.focus() 或页面
-            // 自动聚焦触发的：失焦防键盘弹出，不重开扫码。
-            // 真实用户点按（isTrusted 指针事件）不走这里，随时可扫。
-            if (!e && Date.now() < suppressUntil) {
-              var fel = findVinInput(target, null, null);
-              if (fel) { try { fel.blur(); } catch(err) {} return true; }
               return false;
             }
             var el = findVinInput(target, ex, ey);
@@ -1513,8 +1567,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     func handleVinTapScanRequest() {
         guard vinTapScanEnabled else { return }
         let now = Date()
-        // 原生抑制门：识别填入后窗口内网页请求一律忽略（页面跳转丢
-        // JS 抑制、自动聚焦误发请求都挡住）；悬浮扫码按钮不走这里。
+        // 原生抑制门：只挡扫码关闭动画期 0.8 秒的延迟请求；
+        // 能走到这里的请求源于真实点按（JS 已滤合成事件），
+        // 窗口过后立即放行。悬浮扫码按钮不走这里。
         if let until = vinTapSuppressUntil, now < until { return }
         if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
         lastVinTapScanAt = now
@@ -1527,7 +1582,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     func scanCompleted() {
         vinTapScanActive = false
         lastVinTapScanAt = nil
-        vinTapSuppressUntil = Date().addingTimeInterval(4)
+        vinTapSuppressUntil = Date().addingTimeInterval(0.8)
         webView.evaluateJavaScript(
             "window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
             completionHandler: nil)
@@ -1603,6 +1658,21 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'loginReady'}); } catch(e) {}
         }
       }
+      // 手动编辑登录框（真实输入）：通知原生暂停自动填/点，
+      // 不劫持手动换号。程序 setVal 派发的 input 不可信，不触发。
+      var lastManualSent = 0;
+      document.addEventListener('input', function(e){
+        if (!e.isTrusted) return;
+        var t = e.target;
+        if (!t || t.tagName !== 'INPUT') return;
+        var f = fields();
+        if (!f || (t !== f.user && t !== f.pw)) return;
+        window.__vwmsManualLoginEditAt = Date.now();
+        var now = Date.now();
+        if (now - lastManualSent < 1000) return;
+        lastManualSent = now;
+        try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'manualLoginEdit'}); } catch(err) {}
+      }, true);
       document.addEventListener('submit', function(){ send(); }, true);
       document.addEventListener('click', function(e){
         var el = e.target;
@@ -1785,14 +1855,30 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
 
     private func startCredentialSaveWatch() {
         credentialSaveWatchTask?.cancel()
+        // 同一性守卫：捕获本次暂存的账号+时刻，超时清理只清
+        // 这一份；期间用户改输新账号暂存了新的一份，旧监听
+        // 不得把新暂存清掉或把旧（错）密码存下。
+        let watched = pendingCapturedCredential
+        let watchedAt = pendingCapturedAt
         credentialSaveWatchTask = Task { [weak self] in
-            // 登录跳转/SPA 渲染需要时间：约 20 秒内反复检测是否已离开登录页。
-            for _ in 0..<28 {
-                try? await Task.sleep(nanoseconds: 700_000_000)
+            // 前约 20 秒密检（登录跳转/SPA 渲染），之后降频检到
+            // 180 秒窗口结束（手动输验证码慢登录也覆盖）。
+            for attempt in 0..<60 {
+                let delay: UInt64 = attempt < 28 ? 700_000_000 : 5_000_000_000
+                try? await Task.sleep(nanoseconds: delay)
                 if Task.isCancelled { return }
                 guard let self else { return }
                 if await self.checkPendingCredentialSaveOnce() { return }
+                if let watchedAt,
+                   Date().timeIntervalSince(watchedAt) > 180 { break }
             }
+            guard let self, let watched,
+                  self.pendingCapturedCredential?.username == watched.username,
+                  self.pendingCapturedCredential?.password == watched.password,
+                  self.pendingCapturedAt == watchedAt else { return }
+            self.pendingCapturedCredential = nil
+            self.pendingCapturedAt = nil
+            self.credentialSaveWatchTask = nil
         }
     }
 
@@ -1808,10 +1894,15 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     @discardableResult
     private func checkPendingCredentialSaveOnce() async -> Bool {
         guard let credential = pendingCapturedCredential else { return true }
-        if let capturedAt = pendingCapturedAt,
-           Date().timeIntervalSince(capturedAt) > 180 {
-            pendingCapturedCredential = nil
-            pendingCapturedAt = nil
+        let capturedAt = pendingCapturedAt
+        if let capturedAt, Date().timeIntervalSince(capturedAt) > 180 {
+            // 180 秒窗口过期只清同一份暂存。
+            if pendingCapturedCredential?.username == credential.username,
+               pendingCapturedCredential?.password == credential.password,
+               pendingCapturedAt == capturedAt {
+                pendingCapturedCredential = nil
+                pendingCapturedAt = nil
+            }
             return true
         }
         let js = """
@@ -1845,7 +1936,15 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 continuation.resume(returning: value as? String)
             }
         }
-        guard result == "inside", pendingCapturedCredential != nil else { return false }
+        // await 期间暂存可能已被新一次手动登录替换：只存本次
+        // 检查的这一份，且仍在 180 秒窗口内，旧错密码不误存、
+        // 新暂存不被顺带清掉。
+        guard result == "inside",
+              pendingCapturedCredential?.username == credential.username,
+              pendingCapturedCredential?.password == credential.password,
+              pendingCapturedAt == capturedAt,
+              capturedAt.map({ Date().timeIntervalSince($0) <= 180 }) ?? false
+        else { return false }
         pendingCapturedCredential = nil
         pendingCapturedAt = nil
         credentialSaveWatchTask?.cancel()
@@ -1896,6 +1995,23 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     func autoFillCredential() {
         guard autoFillEnabled, let credential = CredentialStore.load() else { return }
         let now = Date()
+        // 不劫持手动换号：刚手动编辑过登录框（180 秒内）不填不点，
+        // 清空框想换号时不把保存账号塞回去自动提交。
+        if let editedAt = lastManualLoginEditAt,
+           now.timeIntervalSince(editedAt) < 180 { return }
+        // 已有与保存账号不同的手动暂存（正手动登录别的账号）时
+        // 不插手；暂存过期（>180 秒）先清掉再恢复自动登录。
+        if let pending = pendingCapturedCredential,
+           (pending.username != credential.username
+            || pending.password != credential.password) {
+            if let capturedAt = pendingCapturedAt,
+               now.timeIntervalSince(capturedAt) > 180 {
+                pendingCapturedCredential = nil
+                pendingCapturedAt = nil
+            } else {
+                return
+            }
+        }
         let mayAutoLogin = autoLoginEnabled && !autoLoginAttemptInFlight
             && autoLoginClickCount < 3
             && (lastAutoLoginAttemptAt.map { now.timeIntervalSince($0) >= 8 } ?? true)
@@ -1982,9 +2098,14 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
             }
             if (!user) continue;
-            // 框里已有手动输入的其它账号密码：不覆盖、不自动点。
-            if (pw.value && (pw.value !== vals[1]
-                || (user.value && user.value.trim() !== vals[0]))) return 'manual';
+            // 刚手动编辑过登录框：不填不点（手动换号优先）。
+            if (window.__vwmsManualLoginEditAt
+                && Date.now() - window.__vwmsManualLoginEditAt < 180000) return 'manual';
+            // 框里已有手动输入的其它账号或密码：不覆盖、不填
+            // 保存密码、不自动点。只输了别的账号、密码还空着
+            // 也算手动换号，不能把保存密码配上去提交。
+            if ((user.value && user.value.trim() !== vals[0])
+                || (pw.value && pw.value !== vals[1])) return 'manual';
             if (!user.value) setVal(user, vals[0]);
             if (!pw.value) setVal(pw, vals[1]);
             if (!vals[2]) return 'filled';
@@ -1996,6 +2117,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (btn) {
               window.__vwmsAutoLoginAt = nowMs;
               setTimeout(function(){
+                // 延迟期间用户改了账号/密码（手动换号）：放弃点击。
+                if (user.value.trim() !== vals[0] || pw.value !== vals[1]) return;
                 try {
                   var r = btn.getBoundingClientRect();
                   var x = r.left + r.width / 2, y = r.top + r.height / 2;
@@ -2026,6 +2149,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (pw.form) {
               window.__vwmsAutoLoginAt = nowMs;
               setTimeout(function(){
+                if (user.value.trim() !== vals[0] || pw.value !== vals[1]) return;
                 try {
                   if (pw.form.requestSubmit) { pw.form.requestSubmit(); } else { pw.form.submit(); }
                 } catch(e) {}
@@ -2190,55 +2314,75 @@ extension VWMSWebViewModel: WKNavigationDelegate, WKUIDelegate {
     }
 
     // 网页 JS 弹窗：用系统弹窗呈现，不然网页确认框点了没反应。
+    // completion 必须恰好调用一次（与鸿讯同步）：已有弹窗/找不到
+    // 可呈现 VC 时走兜底回调默认值，网页 JS 不挂死。
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        // 呈现失败也必须回调，否则网页 JS 挂死。
-        if !presentAlert(title: nil, message: message, actions: [
-            UIAlertAction(title: "好", style: .default) { _ in completionHandler() }
-        ]) { completionHandler() }
+        var done = false
+        func finish() {
+            if done { return }
+            done = true
+            completionHandler()
+        }
+        presentAlert(title: nil, message: message, actions: [
+            UIAlertAction(title: "好", style: .default) { _ in finish() }
+        ], onFailure: finish)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        if !presentAlert(title: nil, message: message, actions: [
-            UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) },
-            UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) }
-        ]) { completionHandler(false) }
+        var done = false
+        func finish(_ value: Bool) {
+            if done { return }
+            done = true
+            completionHandler(value)
+        }
+        presentAlert(title: nil, message: message, actions: [
+            UIAlertAction(title: "取消", style: .cancel) { _ in finish(false) },
+            UIAlertAction(title: "确定", style: .default) { _ in finish(true) }
+        ], onFailure: { finish(false) })
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
                  defaultText: String?, initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping (String?) -> Void) {
+        var done = false
+        func finish(_ value: String?) {
+            if done { return }
+            done = true
+            completionHandler(value)
+        }
         let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
         alert.addTextField { $0.text = defaultText }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in finish(nil) })
         alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
-            completionHandler(alert.textFields?.first?.text)
+            finish(alert.textFields?.first?.text)
         })
-        if !present(alert) { completionHandler(nil) }
+        if !present(alert) { finish(nil) }
     }
 
-    @discardableResult
     private func presentAlert(title: String?, message: String,
-                              actions: [UIAlertAction]) -> Bool {
+                              actions: [UIAlertAction],
+                              onFailure: @escaping () -> Void) {
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         actions.forEach { alert.addAction($0) }
-        return present(alert)
+        if !present(alert) { onFailure() }
     }
 
-    /// 呈现成功返回 true；找不到可呈现的顶层 VC 返回 false，
-    /// 调用方必须兜底调用 completion，网页 JS 才不会挂死。
-    @discardableResult
+    /// 返回是否已开始呈现；无前台窗口/根控制器未上屏/已有系统
+    /// 弹窗时返回 false，调用方必须走 completion 兜底。
     private func present(_ alert: UIAlertController) -> Bool {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
                 ?? scenes.first,
-              var top = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
-                ?? scene.windows.first?.rootViewController else {
+              let window = scene.windows.first(where: { $0.isKeyWindow })
+                ?? scene.windows.first(where: { !$0.isHidden }),
+              var top = window.rootViewController else {
             return false
         }
         while let presented = top.presentedViewController { top = presented }
+        if top is UIAlertController { return false }
         guard top.view.window != nil, !top.isBeingDismissed else { return false }
         top.present(alert, animated: true)
         return true
@@ -2262,9 +2406,12 @@ extension VWMSWebViewModel: WKScriptMessageHandler {
                 self.rememberRoute(child: child, url: url)
             } else if type == "vinTapScan" {
                 self.handleVinTapScanRequest()
+            } else if type == "manualLoginEdit" {
+                self.lastManualLoginEditAt = Date()
             } else if type == "inside" {
                 self.autoLoginClickCount = 0
                 self.lastAutoLoginAttemptAt = nil
+                self.lastManualLoginEditAt = nil
                 self.checkPendingCredentialSave()
             } else if type == "loginReady" {
                 self.autoFillCredential()
