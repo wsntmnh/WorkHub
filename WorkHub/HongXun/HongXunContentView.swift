@@ -259,8 +259,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     private func recordScan(vin: String, last6: String, method: String) {
         let js = """
         (function(){
-          var known = ['入库扫描','入库检查','下线扫描','下线驳运','入库驳运',
-                       '无计划移位（驳运）','无计划移位(驳运)','出库扫描','库存查询'];
+          var known = ['移车待检','入库任务','出库任务','入库','出库','库存查询','车辆查询'];
           function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
           var dt = norm(document.title || '');
           if (known.indexOf(dt) >= 0) return dt;
@@ -273,7 +272,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return t;
           }
           var text = (document.body && document.body.innerText) || '';
-          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          var names = ['移车待检','派车单号','电检库位','入库任务','出库任务','已组板','南京整车基地','尚界','库存查询','我的任务'];
           var n = 0;
           for (var j = 0; j < names.length; j++) if (text.indexOf(names[j]) >= 0) n++;
           if (n >= 3) return '主界面';
@@ -580,8 +579,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             filled = (normVal(target.value) === normVal(v));
           }
-          window.__vwmsLastVin = v;
-          if (win !== window) win.__vwmsLastVin = v;
+          if (filled && /^[A-HJ-NPR-Z0-9]{17}$/.test(v)) {
+            window.__vwmsLastVin = v;
+            if (win !== window) win.__vwmsLastVin = v;
+          }
           // 登记本次尝试（成败都记）：失败后同一次点按的后续事件
           // 不反复 insertText，tap 脚本据此放行手动输入；成功才
           // 另登记去重，与 tap 脚本 window 级共享。
@@ -605,8 +606,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               win.__vwmsLastAutoFillEl = target;
             }
           }
-          // uni-input 组件层事件（detail.value）
-          var cur = target.parentElement;
+          // uni-input 组件层事件（detail.value）：填入失败不发，
+          // 免得显示没值、模型却被写成 VIN。
+          var cur = filled ? target.parentElement : null;
           for (var ud = 0; ud < 4 && cur; ud++) {
             try { cur.dispatchEvent(new win.CustomEvent('input', {bubbles:true, detail:{value:v}})); } catch(e) {}
             try { cur.dispatchEvent(new win.CustomEvent('change', {bubbles:true, detail:{value:v}})); } catch(e) {}
@@ -730,9 +732,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 重新叠加硬抑制，避免扫码后数秒点框无反应）。
           window.__vwmsVinTapSuppress = function(ms, hardMs){
             var soft = ms || 5000;
-            window.__vwmsVinTapSuppressUntil = Date.now() + soft;
+            window.__vwmsVinTapSuppressUntil = Math.max(
+              window.__vwmsVinTapSuppressUntil || 0, Date.now() + soft);
             var hard = (typeof hardMs === 'number') ? hardMs : Math.min(450, soft);
-            window.__vwmsVinTapHardSuppressUntil = Date.now() + Math.max(0, hard);
+            window.__vwmsVinTapHardSuppressUntil = Math.max(
+              window.__vwmsVinTapHardSuppressUntil || 0,
+              Date.now() + Math.max(0, hard));
             clearAwaiting();
           };
           function vinHintText(node){
@@ -804,7 +809,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           function isVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
-            if (el.disabled) return false;
+            if (el.disabled || el.readOnly) return false;
+            var itype = (el.type || 'text').toLowerCase();
+            if (el.tagName === 'INPUT'
+                && ['text','search','tel',''].indexOf(itype) < 0) return false;
             if (isNonVinInput(el)) return false;
             if (vinHintText(el).indexOf('VIN') >= 0) return true;
             // uni-app: placeholder 在 uni-input 组件属性或
@@ -957,7 +965,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 var inp = inputs[i];
                 if (inp.disabled) continue;
                 // 库位类框永不作回填目标，容器里只有库位框时返回空。
-                if (isNonVinInput(inp)) continue;
+                if (!isVinInput(inp)) continue;
                 var r = inp.getBoundingClientRect();
                 if (r.height <= 0) continue;
                 var diff = (typeof y === 'number')
@@ -1038,7 +1046,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               if (!ltoks.length) continue;
               // 去掉 VIN 本身后看标注：请输入VIN/扫VIN码 是输入行
               // 提示，不算车辆标注；VIN码/车架号/VIN：才算。
-              var rest = txt.toUpperCase().replace(/[A-Z0-9]{17}/g, ' ');
+              var rest = txt.toUpperCase().replace(/[A-Z0-9]{17}/g, ' ')
+                .replace(/扫\s*VIN\s*码/g, ' ').replace(/请输入\s*VIN/g, ' ');
               var hasLabel = rest.indexOf('车架号') >= 0
                 || /VIN\\s*码/.test(rest) || /VIN\\s*[:：]/.test(rest)
                 || /(^|[\\s:：])VIN([\\s:：]|$)/.test(rest);
@@ -1089,8 +1098,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             var filled = (normVal(inp.value) === normVal(v));
             window.__vwmsLastFillAttemptOk = filled;
-            // uni-input 组件层事件（detail.value）
-            var cur = inp.parentElement;
+            var cur = filled ? inp.parentElement : null;
             for (var d = 0; d < 4 && cur; d++) {
               try { cur.dispatchEvent(new CustomEvent('input', {bubbles:true, detail:{value:v}})); } catch(err) {}
               try { cur.dispatchEvent(new CustomEvent('change', {bubbles:true, detail:{value:v}})); } catch(err) {}
@@ -1125,7 +1133,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             for (var depth = 0; depth < 4 && cur; depth++) {
               var txt = ((cur.innerText || cur.textContent || cur.value || '') + '')
                 .replace(/\\s+/g, '');
-              if (['确认','提交','保存','登录','登陆','查询','取消'].indexOf(txt) >= 0) return true;
+              if (['确认','提交','保存','登录','登陆','查询','搜索','取消','完成','确定'].indexOf(txt) >= 0) return true;
               cur = cur.parentElement;
             }
             return false;
@@ -1172,6 +1180,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 过后立即走正常红框扫码/左点填入，不再数秒无反应。
             if (Date.now() < window.__vwmsVinTapHardSuppressUntil
                 && !isActionButton(target)) {
+              var htapped = tappedInput(target);
+              if (htapped && !isVinInput(htapped)) return false;
               var hel = findVinInput(target, cx, cy);
               if (hel || labelBandMatch(target).scanVin) {
                 if (e) { e.preventDefault(); e.stopPropagation(); }
@@ -1182,6 +1192,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             // 点到非 VIN 输入框（目的库区/库道/库位/电检库位等）直接
             // 放行手动输入，不自动填、不开扫码、不消费 skipNext。
+            if (isActionButton(target)) return false;
             var tapped = tappedInput(target);
             if (tapped && !isVinInput(tapped)) return false;
             var bands = labelBandMatch(target);
@@ -1248,8 +1259,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 不填、也不拿上次扫描的车顶替，放行手动/红框扫码；
             // 返回 ''（页上无车）才用上次扫描 VIN。
             var pv = pageVin();
-            if (pv === null) return false;
-            var fillVin = pv || window.__vwmsLastVin || '';
+            var hintAll = vinHintText(inp);
+            var isQueryBox = hintAll.indexOf('查询') >= 0
+              || hintAll.indexOf('搜索') >= 0;
+            if (pv === null && !isQueryBox) return false;
+            var fillVin = isQueryBox
+              ? (window.__vwmsLastVin || pv || '')
+              : (pv || window.__vwmsLastVin || '');
             if (!fillVin) return false;
             var now = Date.now();
             // skipNext 消费后同一次点按的后续事件（click 等）一并放行。
@@ -1284,8 +1300,14 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             fillInto(inp, fillVin);
             return true;
           }
-          ['pointerdown', 'touchstart', 'click', 'touchend', 'mouseup'].forEach(function(type){
+          var gestureStart = null;
+          document.addEventListener('touchstart', function(e){
+            var t = e.touches && e.touches[0];
+            gestureStart = t ? {x: t.clientX, y: t.clientY, at: Date.now()} : null;
+          }, true);
+          ['click', 'touchend'].forEach(function(type){
             document.addEventListener(type, function(e){
+              if (gestureStart && Date.now() - gestureStart.at > 600) return;
               handle(e.target, e);
             }, true);
           });
@@ -1296,7 +1318,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (!window.__vwmsVinTapScanEnabled) return;
             if (e.isTrusted || window.__vwmsProgramFocus) return;
             if (Date.now() >= window.__vwmsVinTapSuppressUntil) return;
-            var fel = findVinInput(e.target, null, null);
+            var fel = isVinInput(e.target) ? e.target : null;
             if (fel) {
               e.preventDefault(); e.stopPropagation();
               try { if (fel.blur) fel.blur(); } catch(err) {}
@@ -1334,7 +1356,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         vinTapSuppressUntil = Date().addingTimeInterval(0.45)
         vinTapSoftSuppressUntil = Date().addingTimeInterval(8)
         webView.evaluateJavaScript(
-            "window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
+            "window.__vwmsSkipNextUntil=0; window.__vwmsAllowUntil=0; window.__vwmsVinTapSuppress ? window.__vwmsVinTapSuppress(8000) : (window.__vwmsVinTapReset && window.__vwmsVinTapReset());",
             completionHandler: nil)
     }
 
@@ -1342,6 +1364,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 同时清扫码前聚焦标记，免得下次扫码填回旧框。
     func scanCancelled() {
         lastVinTapScanAt = nil
+        vinTapSuppressUntil = Date().addingTimeInterval(0.45)
         let clearMark = "document.querySelectorAll('[data-vwms-target]').forEach(function(e){e.removeAttribute('data-vwms-target');});"
         if vinTapScanActive {
             vinTapScanActive = false
@@ -1484,10 +1507,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         // 已在站内（模块卡片出现且无密码框）：通知原生重置自动登录计数。
         if (now - lastInside >= 3000) {
           var text = (document.body && document.body.innerText) || '';
-          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          var names = ['移车待检','入库任务','出库任务','派车单号','已组板'];
           var n = 0;
           for (var i = 0; i < names.length; i++) if (text.indexOf(names[i]) >= 0) n++;
-          if (n >= 3) {
+          if (n >= 2) {
             lastInside = now;
             window.__hongxunManualLoginEdit = 0;
             try { window.webkit.messageHandlers.hongxunCred.postMessage({type:'inside'}); } catch(e) {}
@@ -1496,7 +1519,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
       }
       setInterval(checkReady, 1000);
       try {
-        new MutationObserver(checkReady).observe(document.documentElement, {childList:true, subtree:true});
+        new MutationObserver(function(){ var n=Date.now(); if(n-(window.__hongxunLastCheck||0)<500) return; window.__hongxunLastCheck=n; checkReady(); }).observe(document.documentElement, {childList:true, subtree:true});
       } catch(e) {}
       setTimeout(checkReady, 300);
       setTimeout(checkReady, 1200);
@@ -1521,7 +1544,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     private func startCredentialSaveWatch() {
         credentialSaveWatchTask?.cancel()
         let watched = pendingCapturedCredential
-        credentialSaveWatchTask = Task { [weak self] in
+        credentialSaveWatchTask = Task { @MainActor [weak self] in
             // 登录跳转/SPA 渲染需要时间：约 28 秒内反复检测站内标记。
             for _ in 0..<40 {
                 try? await Task.sleep(nanoseconds: 700_000_000)
@@ -1543,7 +1566,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 页面加载完成/回到前台时也补检一次待保存账号。
     func checkPendingCredentialSave() {
         guard pendingCapturedCredential != nil else { return }
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             _ = await self?.checkPendingCredentialSaveOnce()
         }
     }
@@ -1571,16 +1594,15 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 明确站内标记才算登录成功：首页模块卡片 ≥3 个，或菜单/
           // 页签文字 ≥2 个。无标记一律不存——密码输错停在错误页、
           // 跳转中间页、URL 不带 login 都不能误存错密码。
-          var homeNames = ['入库管理','下线管理','出库管理','库存管理',
-                           '库内管理','备车管理','选装车管理'];
+          var homeNames = ['移车待检','派车单号','电检库位','入库任务',
+                           '出库任务','已组板','南京整车基地','尚界'];
           var homeCount = 0;
           for (var j = 0; j < homeNames.length; j++) {
             if (text.indexOf(homeNames[j]) >= 0) homeCount++;
           }
-          if (homeCount >= 3) return 'inside';
-          var menuNames = ['入库扫描','入库检查','下线扫描','下线驳运',
-                           '入库驳运','无计划移位','首页','我的',
-                           '退出登录','个人中心'];
+          if (homeCount >= 2) return 'inside';
+          var menuNames = ['移车待检','扫VIN码','电检库位','入库','出库',
+                           '库存','首页','我的','退出登录','个人中心'];
           var menuCount = 0;
           for (var k = 0; k < menuNames.length; k++) {
             if (text.indexOf(menuNames[k]) >= 0) menuCount++;
@@ -1627,7 +1649,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 从后台回来都走这里，避免只检测一次错过登录框。
     func scheduleAutoFillRetries() {
         autoFillRetryTask?.cancel()
-        autoFillRetryTask = Task { [weak self] in
+        autoFillRetryTask = Task { @MainActor [weak self] in
             for delay in [0.0, 0.8, 1.2, 2.0, 3.0, 4.0] {
                 if delay > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -1749,7 +1771,11 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 标记），或框里账号与已存不一致（哪怕密码框还空着），
             // 或密码与已存不一致——一律不填已存密码、不自动登录。
             var docWin = all[d].defaultView || window;
-            if (window.__hongxunManualLoginEdit || docWin.__hongxunManualLoginEdit) return 'manual';
+            var manualAt = Math.max(window.__hongxunManualLoginEdit || 0,
+              docWin.__hongxunManualLoginEdit || 0);
+            if (manualAt && Date.now() - manualAt < 600000) return 'manual';
+            window.__hongxunManualLoginEdit = 0;
+            docWin.__hongxunManualLoginEdit = 0;
             if (user.value && user.value.trim() !== vals[0]) return 'manual';
             if (pw.value && pw.value !== vals[1]) return 'manual';
             if (!user.value) setVal(user, vals[0]);
@@ -1774,7 +1800,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 try {
                   var r = btn.getBoundingClientRect();
                   var x = r.left + r.width / 2, y = r.top + r.height / 2;
-                  ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click']
+                  ['pointerdown','pointerup','click']
                     .forEach(function(type){
                       var ev = null;
                       try {
@@ -1854,6 +1880,7 @@ extension HongXunWebViewModel: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         loadError = nil
         syncState()
+        pushVinTapScanSetting()
         reapplyVinTapSuppress()
     }
 
@@ -2263,7 +2290,7 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
 
     private func configureSession() {
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.delivered, self.session.inputs.isEmpty else { return }
             let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
                 ?? AVCaptureDevice.default(for: .video)
             guard let device,
@@ -2643,6 +2670,7 @@ struct HongXunContentView: View {
         }
         .background(Color.white)
         .preferredColorScheme(.light)
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay(alignment: .top) {
             if model.isLoading {
                 ProgressView()
@@ -2819,7 +2847,8 @@ struct HongXunContentView: View {
                 model.goBack()
             } label: {
                 Image(systemName: "chevron.left")
-                    .frame(width: 30, height: 44)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .disabled(!model.canGoBack)
             .opacity(model.canGoBack ? 1 : 0.3)
@@ -2828,7 +2857,8 @@ struct HongXunContentView: View {
                 model.reload()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .frame(width: 30, height: 44)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
 
             Spacer(minLength: 4)
@@ -2844,8 +2874,8 @@ struct HongXunContentView: View {
                         .lineLimit(1)
                 }
                 .fixedSize()
-                .padding(.horizontal, 5)
-                .frame(height: 44)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 58, minHeight: 44)
                 .contentShape(Rectangle())
             }
             Button {
@@ -2859,8 +2889,8 @@ struct HongXunContentView: View {
                         .lineLimit(1)
                 }
                 .fixedSize()
-                .padding(.horizontal, 5)
-                .frame(height: 44)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 58, minHeight: 44)
                 .contentShape(Rectangle())
             }
             Button {
@@ -2874,8 +2904,8 @@ struct HongXunContentView: View {
                         .lineLimit(1)
                 }
                 .fixedSize()
-                .padding(.horizontal, 5)
-                .frame(height: 44)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 58, minHeight: 44)
                 .contentShape(Rectangle())
             }
         }
