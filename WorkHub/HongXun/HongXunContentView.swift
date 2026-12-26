@@ -1230,7 +1230,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (typeof cx === 'number') {
               if (rect && rect.width > 0) {
                 if (cx > rect.right + 64) return false;
-                red = cx >= rect.left + rect.width * 0.72;
+                red = cx >= Math.max(rect.left + rect.width * 0.72, window.innerWidth * 0.72);
               } else {
                 red = cx >= window.innerWidth * 0.72;
               }
