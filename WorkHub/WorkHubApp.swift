@@ -146,7 +146,7 @@ struct WorkHubRootView: View {
                 }
                 if model.visited.contains(3) {
                     HongXunContentView()
-                        .padding(.top, max(model.topInset, 59))
+                        .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
                         .opacity(model.activeApp == 3 ? 1 : 0)
                         .allowsHitTesting(model.activeApp == 3)
