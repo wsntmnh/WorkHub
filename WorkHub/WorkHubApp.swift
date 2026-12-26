@@ -489,9 +489,9 @@ struct SideSwitcherView: View {
                     }
                     .padding(.vertical, 14)
                     .frame(width: 76)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 22))
+                    .background(Color.clear)
                     // 整层先合成再位移，拖动时不逐个子视图重绘出残影
-                    .compositingGroup()
+                    .drawingGroup()
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 8)
                             .onChanged { value in
@@ -515,7 +515,7 @@ struct SideSwitcherView: View {
                         if switcherDragging { transaction.animation = nil }
                     }
                     // 只从右侧滑入，不叠 opacity（半透明过渡是残影来源之一）
-                    .transition(.move(edge: .trailing))
+                    .transition(.identity)
                 } else {
                     Button {
                         withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
@@ -530,10 +530,10 @@ struct SideSwitcherView: View {
                     }
                     .buttonStyle(.plain)
                     // 把手跟随面板偏移：拖到哪收起把手就在哪，展开不跳位
-                    .compositingGroup()
+                    .drawingGroup()
                     .offset(y: baseY)
                     .animation(nil, value: switcherDragY)
-                    .transition(.move(edge: .trailing))
+                    .transition(.identity)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .trailing)
