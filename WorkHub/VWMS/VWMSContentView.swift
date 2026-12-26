@@ -740,7 +740,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           if (!target) return 'nofield';
           function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
           function normText(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
-          function confirmButtons(){
+          function namedButtons(names){
             var list = [];
             for (var d = 0; d < allDocs.length; d++) {
               var els = allDocs[d].querySelectorAll(
@@ -749,7 +749,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 var el = els[i];
                 if (el.disabled) continue;
                 var text = normText(el.innerText || el.textContent || el.value || '');
-                if (text !== '确认') continue;
+                if (names.indexOf(text) < 0) continue;
                 var r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) continue;
                 var st = el.ownerDocument.defaultView.getComputedStyle(el);
@@ -766,16 +766,27 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           }
           // 只点填入后新出现的「确认」：填入前已可见的（同一元素，
           // 或重渲染后同位置同尺寸的）一律不点。
-          function newConfirmButton(preExisting, preSigs){
-            var best = null, bestArea = 0;
-            var list = confirmButtons();
+          function newNamedButton(names, preExisting, preSigs, matchVin){
+            var best = null, bestArea = 0, bestMatch = false;
+            var list = namedButtons(names);
             for (var i = 0; i < list.length; i++) {
               var el = list[i];
               if (preExisting.indexOf(el) >= 0) continue;
               if (preSigs.indexOf(confirmSig(el)) >= 0) continue;
               var r = el.getBoundingClientRect();
               var area = r.width * r.height;
-              if (!best || area < bestArea) { best = el; bestArea = area; }
+              var matched = false;
+              if (matchVin) {
+                var node = el;
+                for (var up = 0; up < 6 && node; up++) {
+                  var t = normText(node.innerText || node.textContent || '');
+                  if (t.indexOf(v) >= 0) { matched = true; break; }
+                  node = node.parentElement;
+                }
+              }
+              if (!best || (matched && !bestMatch) || (matched === bestMatch && area < bestArea)) {
+                best = el; bestArea = area; bestMatch = matched;
+              }
             }
             return best;
           }
@@ -805,7 +816,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               });
           }
           // 填入前记录已有「确认」集合，之后只点新出现的确认。
-          var preExistingConfirms = confirmButtons();
+          var autoNames = ['确认', '选择', '开始驳运'];
+          var preExistingConfirms = namedButtons(autoNames);
           var preConfirmSigs = preExistingConfirms.map(confirmSig);
           target.focus();
           if (target.isContentEditable) {
@@ -837,20 +849,35 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           target.removeAttribute('data-vwms-target');
           // 轮询约 3 秒等填入后新出现的「确认」（查询结果/弹窗），
           // 出现点一次；连扫新一轮开始后本轮轮询立即作废。
-          var waited = 0;
-          while (waited <= 3000) {
+          // 填入后自动链：新出现「选择」（完整VIN弹窗，匹配后6位优先）
+          // → 车辆卡片「开始驳运」；无弹窗时点新出现「确认」。
+          // 每种只点一次，token 防连扫重复；不点提交/保存。
+          var clicked = {};
+          var waited = 0, lastActionAt = 0;
+          while (waited <= 10000) {
             if (window.__vwmsFillToken !== fillToken) return 'superseded';
-            var btn = newConfirmButton(preExistingConfirms, preConfirmSigs);
-            if (btn) {
-              if (window.__vwmsFillToken !== fillToken) return 'superseded';
-              tapEl(btn);
-              return 'confirmed';
+            var acted = false;
+            if (!clicked['选择']) {
+              var sel = newNamedButton(['选择'], preExistingConfirms, preConfirmSigs, true);
+              if (sel) { tapEl(sel); clicked['选择'] = true; acted = true; }
             }
+            if (!acted && clicked['选择'] && !clicked['开始驳运']) {
+              var start = newNamedButton(['开始驳运'], preExistingConfirms, preConfirmSigs, true);
+              if (start) { tapEl(start); clicked['开始驳运'] = true; acted = true; }
+            }
+            if (!acted && !clicked['确认'] && !clicked['选择']) {
+              var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, false);
+              if (btn) { tapEl(btn); clicked['确认'] = true; acted = true; }
+            }
+            if (clicked['开始驳运']) return 'confirmed';
+            if (acted) { lastActionAt = waited; }
+            if (waited - lastActionAt > 3500 && (clicked['确认'] || clicked['选择'])) break;
+            if (!clicked['确认'] && !clicked['选择'] && waited > 3000) break;
             await sleep(60);
             waited += 60;
           }
           if (window.__vwmsFillToken !== fillToken) return 'superseded';
-          return 'filled';
+          return (clicked['确认'] || clicked['选择']) ? 'confirmed' : 'filled';
         """
         webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
             DispatchQueue.main.async {
