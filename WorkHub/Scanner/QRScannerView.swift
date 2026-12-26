@@ -124,6 +124,13 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     var onPhotoCaptureFailed: ((String) -> Void)?
     private var captureSession: AVCaptureSession?
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    /// setupCamera 防重入标记：调用当下同步置位（不等后台队列排到），
+    /// 并发/连点的第二次调用直接返回，不会建出两个会话互相抢相机
+    private var isSettingUpCamera = false
+    private let setupLock = NSLock()
+    /// 切走模块时相机还没建好/没权限：记下待办，切回扫码模块时再走权限+建会话，
+    /// 不在其它模块里启动相机或弹相机权限框
+    private var pendingCameraSetup = false
 
     // 取景框（视图坐标）：只有框内的码/文字才算识别
     private var scanRegionInView: CGRect?
@@ -249,6 +256,9 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        // 先碰一下模块闸让它注册 tabChanged 监听（注册顺序在下面本类
+        // 监听之前，切换时闸先更新、本类回调里读到的就是新状态）
+        _ = ScannerModuleGate.shared
         checkPermission()
 
         if launchHolding {
@@ -314,7 +324,7 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
 
     @objc private func sessionInterruptionEnded(_ notification: Notification) {
         guard let session = notification.object as? AVCaptureSession, session === captureSession else { return }
-        if wantsSessionRunning {
+        if wantsSessionRunning, ScannerModuleGate.shared.isActive {
             startSessionIfNeeded()
             if desiredTorchOn { setTorch(on: true) }
         }
@@ -325,10 +335,11 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
         if isCapturingPhoto {
             failPendingCapture(message: "相机出错，拍照未完成，请重试")
         }
-        guard wantsSessionRunning else { return }
+        guard wantsSessionRunning, ScannerModuleGate.shared.isActive else { return }
         // 运行时错误后会话可能已停：停干净再重启一次
         sessionQueue.async { [weak self] in
-            guard let self, let session = self.captureSession, self.wantsSessionRunning else { return }
+            guard let self, let session = self.captureSession, self.wantsSessionRunning,
+                  ScannerModuleGate.shared.isActive else { return }
             if session.isRunning { session.stopRunning() }
             session.startRunning()
             if self.desiredTorchOn { self.setTorch(on: true) }
@@ -338,6 +349,8 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     /// 拍照无结果收尾（看门狗超时 / 会话中断 / 运行时错误共用）：
     /// 清掉进行中标记、恢复对焦、通知界面恢复；迟到的照片回调会被丢弃
     private func failPendingCapture(message: String) {
+        // 作废对焦等待代次：看门狗/中断收尾后，迟到的等对焦链不能再按下快门
+        focusWaitGeneration += 1
         captureWatchdog?.cancel()
         captureWatchdog = nil
         activeCaptureID = nil
@@ -375,9 +388,37 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     /// AVFoundation 不允许在多个线程上同时启停同一个 Session，否则可能直接崩溃
     private func startSessionIfNeeded() {
         wantsSessionRunning = true
+        // 模块闸：切走扫码模块后任何路径（回前台/resetScan/预设变更等）
+        // 都不能把相机启动起来；意图先记下，切回时 tabChanged 再真正启动。
+        // 队列里再查一次，堵住入队后才切走的竞态。
+        guard ScannerModuleGate.shared.isActive else { return }
         sessionQueue.async { [weak self] in
-            guard let self, let session = self.captureSession, !session.isRunning else { return }
+            guard let self, let session = self.captureSession, !session.isRunning,
+                  self.wantsSessionRunning, ScannerModuleGate.shared.isActive else { return }
             session.startRunning()
+        }
+    }
+
+    /// 识别结果投递到 SwiftUI 前最后一道闸：识别在后台通道命中、回调
+    /// 还没跑到主线程时用户切走了模块，就丢弃这条结果（不入库/不复制/
+    /// 不拍照），同时解锁识别，免得切回来扫码锁死。
+    private func deliverScan(_ value: String, _ name: String, generation: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard ScannerModuleGate.shared.isCurrent(generation) else {
+                self.scanLock.lock()
+                self.hasScanned = false
+                self.lastScanTime = nil
+                self.scanLock.unlock()
+                self.pendingVIN = nil
+                self.pendingVINCount = 0
+                // 已经切回来了（代次变了但模块激活）：相机刚才没启动，补启动
+                if ScannerModuleGate.shared.isActive {
+                    self.startSessionIfNeeded()
+                }
+                return
+            }
+            self.onScan?(value, name)
         }
     }
 
@@ -393,9 +434,21 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     @objc private func workHubTabChanged(_ notification: Notification) {
         let active = (notification.userInfo?["index"] as? Int) == 1
         if active {
-            scanLock.lock(); let shouldStart = !hasScanned; scanLock.unlock()
-            if shouldStart { startSessionIfNeeded() }
+            if pendingCameraSetup {
+                pendingCameraSetup = false
+                checkPermission()
+            } else {
+                scanLock.lock(); let shouldStart = !hasScanned; scanLock.unlock()
+                if shouldStart { startSessionIfNeeded() }
+            }
         } else {
+            pendingVIN = nil
+            pendingVINCount = 0
+            // 拍照进行中切走：立刻按失败收尾解锁，不等看门狗，
+            // 也不让等对焦链在别的模块里按下快门（代次已作废）
+            if isCapturingPhoto {
+                failPendingCapture(message: "已切换模块，拍照未完成，请重试")
+            }
             if desiredTorchOn { setTorch(on: false) }
             stopSessionIfNeeded()
         }
@@ -495,13 +548,19 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
             self?.scanLock.unlock()
             if shouldStart {
                 self?.wantsSessionRunning = true
-                session.startRunning()
+                if ScannerModuleGate.shared.isActive {
+                    session.startRunning()
+                }
             }
         }
     }
 
     // MARK: - 重新初始化（启动失败兜底）
     func restartCamera() {
+        guard ScannerModuleGate.shared.isActive else {
+            pendingCameraSetup = true
+            return
+        }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             if captureSession == nil {
@@ -742,13 +801,24 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
 
     // MARK: - 权限检查
     private func checkPermission() {
+        // 切走模块时不启动相机、也不弹权限框；切回时 tabChanged 补走
+        guard ScannerModuleGate.shared.isActive else {
+            pendingCameraSetup = true
+            return
+        }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             DispatchQueue.main.async { self.setupCamera() }
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
-                    granted ? self?.setupCamera() : self?.showPermissionAlert()
+                    guard let self else { return }
+                    // 等用户点权限期间切走了模块：结果先记下，切回再处理
+                    guard ScannerModuleGate.shared.isActive else {
+                        self.pendingCameraSetup = true
+                        return
+                    }
+                    granted ? self.setupCamera() : self.showPermissionAlert()
                 }
             }
         default:
@@ -760,8 +830,44 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     /// 相机配置全部放到 sessionQueue 上做：设备枚举、输入输出装配、startRunning 都可能耗时，
     /// 放在主线程会让启动画面卡住（表现就是一直白屏）。主线程只负责建预览层和回调 UI。
     private func setupCamera() {
+        guard ScannerModuleGate.shared.isActive else {
+            pendingCameraSetup = true
+            return
+        }
+        // 同步防重入：标记在调用当下就置位，第二次调用（连点重启/
+        // 权限回调与启动兜底撞车）直接返回，不排队建第二个会话
+        setupLock.lock()
+        if isSettingUpCamera {
+            setupLock.unlock()
+            return
+        }
+        isSettingUpCamera = true
+        setupLock.unlock()
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            defer {
+                self.setupLock.lock()
+                self.isSettingUpCamera = false
+                self.setupLock.unlock()
+            }
+            // 入队后切走了模块：不建会话，切回时补走
+            guard ScannerModuleGate.shared.isActive else {
+                DispatchQueue.main.async { self.pendingCameraSetup = true }
+                return
+            }
+            // 重建前先停旧会话并摘掉旧预览层，避免两个会话同时占相机、
+            // 旧预览层残留在新层下面
+            if let old = self.captureSession {
+                if old.isRunning { old.stopRunning() }
+                self.captureSession = nil
+                self.photoOutput = nil
+                self.videoDataOutput = nil
+                self.currentVideoInput = nil
+                DispatchQueue.main.async { [weak self] in
+                    self?.previewLayer?.removeFromSuperlayer()
+                    self?.previewLayer = nil
+                }
+            }
 
             let session = AVCaptureSession()
             // 能力判断：并非所有设备都支持 .photo 预设，直接赋值会抛异常
@@ -859,7 +965,10 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
             }
 
             self.wantsSessionRunning = true
-            session.startRunning()
+            // 建会话期间切走了模块：会话留着但不启动，切回时 tabChanged 启动
+            if ScannerModuleGate.shared.isActive {
+                session.startRunning()
+            }
         }
     }
 
@@ -960,9 +1069,7 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
         scanLock.unlock()
 
         let name = CodeSymbologyName.vision(best.0.symbology)
-        DispatchQueue.main.async { [weak self] in
-            self?.onScan?(best.1, name)
-        }
+        deliverScan(best.1, name, generation: ScannerModuleGate.shared.generation)
     }
 
     /// 识别范围过滤：开关关闭时只放行 L 开头的 17 位车架号（L 是国产车 VIN 的 WMI 首位）
@@ -978,6 +1085,7 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
         if vinBusy || now.timeIntervalSince(lastVINDate) < vinInterval { return }
         lastVINDate = now
         vinBusy = true
+        let generation = ScannerModuleGate.shared.generation
 
         // frame 已经是取景框内那一块（框外像素在切帧时就丢掉了），体积只有整帧的 1/10 左右
         vinQueue.async { [weak self] in
@@ -985,6 +1093,13 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
             let match = self.recognizeVIN(in: frame)
             DispatchQueue.main.async {
                 self.vinBusy = false
+                // OCR 跑完时已切走模块（或切走又切回）：这帧结果作废，
+                // 不入库/不复制/不拍照，两帧确认计数一并清掉
+                guard ScannerModuleGate.shared.isCurrent(generation) else {
+                    self.pendingVIN = nil
+                    self.pendingVINCount = 0
+                    return
+                }
                 if let match {
                     self.handleVINMatch(match)
                 } else {
@@ -1083,6 +1198,11 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     }
 
     private func handleVINMatch(_ match: (vin: String, score: Int)) {
+        guard ScannerModuleGate.shared.isActive else {
+            pendingVIN = nil
+            pendingVINCount = 0
+            return
+        }
         // 只认 L 开头的车架号时，其他 VIN 静默忽略
         if !recognizeAnyCode && !match.vin.hasPrefix("L") { return }
         scanLock.lock()
@@ -1115,9 +1235,7 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
 
         pendingVIN = nil
         pendingVINCount = 0
-        DispatchQueue.main.async { [weak self] in
-            self?.onScan?(match.vin, "车架号·钢印OCR")
-        }
+        deliverScan(match.vin, "车架号·钢印OCR", generation: ScannerModuleGate.shared.generation)
     }
 
     /// 是否为一维（条形）码
@@ -1167,15 +1285,26 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
         lastScanTime = Date()
 
         let name = CodeSymbologyName.metadata(object.type)
-        // 回调本身在 videoQueue 上，回到主线程再交给 SwiftUI
-        DispatchQueue.main.async { [weak self] in
-            self?.onScan?(value, name)
-        }
+        // 回调本身在 videoQueue 上，回到主线程再交给 SwiftUI（过模块闸）
+        deliverScan(value, name, generation: ScannerModuleGate.shared.generation)
     }
 
     // MARK: - 拍照（扫描后自动调用，生成预览图）
     func capturePhoto(watermarkContent: String? = nil) {
-        guard !isCapturingPhoto else { return }
+        // 忙时也必须回调失败：旧实现直接 return，调用方已把用途设成
+        // 在拍状态却永远等不到结果，扫码锁死只能杀 App
+        guard !isCapturingPhoto else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onPhotoCaptureFailed?("上一张照片还在处理，请稍后重试")
+            }
+            return
+        }
+        guard ScannerModuleGate.shared.isActive else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onPhotoCaptureFailed?("已切换模块，拍照未完成，请重试")
+            }
+            return
+        }
         guard let photoOutput = photoOutput else {
             DispatchQueue.main.async { [weak self] in
                 self?.onPhotoCaptureFailed?("相机尚未就绪，请稍后重试")
@@ -1257,7 +1386,14 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
     /// 只等对焦不等曝光时，夜里曝光还没调整完就按下快门，快门拖长手抖就糊。
     /// 新的拍照请求会让旧的等待链过期（generation 对不上就直接丢弃），不会连拍两张。
     private func waitForFocusThenCapture(photoOutput: AVCapturePhotoOutput, generation: Int, deadline: Date) {
+        // 代次对不上 = 已被看门狗/中断/切模块收尾并回调过失败，直接丢弃
         guard generation == focusWaitGeneration else { return }
+        guard ScannerModuleGate.shared.isActive else {
+            if isCapturingPhoto {
+                failPendingCapture(message: "已切换模块，拍照未完成，请重试")
+            }
+            return
+        }
         if let device, device.isAdjustingFocus, Date() < deadline {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 self?.waitForFocusThenCapture(photoOutput: photoOutput, generation: generation, deadline: deadline)
@@ -1682,6 +1818,10 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
 
     // MARK: - 点按对焦 / 曝光
     private func addTapToFocus() {
+        // 会话重建会再次走到这里：手势只装一次，免得叠多个重复触发对焦
+        if view.gestureRecognizers?.contains(where: { $0 is UITapGestureRecognizer }) == true {
+            return
+        }
         // 允许同时识别（不影响 SwiftUI 层按钮，这些按钮在宿主视图之上）
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTapToFocus(_:)))
         tap.numberOfTapsRequired = 1
