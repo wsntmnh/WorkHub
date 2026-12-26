@@ -1047,7 +1047,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               // 去掉 VIN 本身后看标注：请输入VIN/扫VIN码 是输入行
               // 提示，不算车辆标注；VIN码/车架号/VIN：才算。
               var rest = txt.toUpperCase().replace(/[A-Z0-9]{17}/g, ' ')
-                .replace(/扫\s*VIN\s*码/g, ' ').replace(/请输入\s*VIN/g, ' ');
+                .replace(/扫\\s*VIN\\s*码/g, ' ').replace(/请输入\\s*VIN/g, ' ');
               var hasLabel = rest.indexOf('车架号') >= 0
                 || /VIN\\s*码/.test(rest) || /VIN\\s*[:：]/.test(rest)
                 || /(^|[\\s:：])VIN([\\s:：]|$)/.test(rest);
