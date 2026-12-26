@@ -202,6 +202,21 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(appDidBecomeActive),
             name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardWillShow),
+            name: UIResponder.keyboardWillShowNotification, object: nil)
+    }
+
+    @objc private func keyboardWillShow() {
+        // 键盘弹出时 WKWebView 会把页面上滚露出输入框，顶栏被状态栏挡住；
+        // 动画后把滚动复位，顶栏保持原位。
+        for delay in [0.05, 0.3, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.webView.scrollView.contentInset = .zero
+                self.webView.scrollView.setContentOffset(.zero, animated: false)
+            }
+        }
     }
 
     @objc private func appDidBecomeActive() {
