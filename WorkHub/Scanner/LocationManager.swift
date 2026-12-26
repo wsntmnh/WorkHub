@@ -65,9 +65,38 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+        // 先碰模块闸让它注册监听，再注册自己的（切换时闸先更新）
+        _ = ScannerModuleGate.shared
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(workHubTabChanged(_:)),
+            name: Notification.Name("WorkHub.tabChanged"),
+            object: nil
+        )
+    }
+
+    /// 离开扫码模块停定位（不占着 GPS），切回时若离开前在定位就恢复
+    @objc private func workHubTabChanged(_ notification: Notification) {
+        let active = (notification.userInfo?["index"] as? Int) == 1
+        if active {
+            if resumeOnModuleReturn {
+                resumeOnModuleReturn = false
+                startUpdating()
+            }
+        } else {
+            if wantsUpdates { resumeOnModuleReturn = true }
+            stopUpdating()
+        }
     }
 
     private var wantsUpdates = false
+    /// 离开扫码模块时正在定位：切回模块自动恢复
+    private var resumeOnModuleReturn = false
+    /// 本轮定位会话是否已开始：新会话开始时清掉上一轮的最优 fix 与旧地址，
+    /// 免得换了地点还拿旧地址打水印；会话内暂停/恢复不清
+    private var sessionActive = false
+    /// 反解析代次：会话结束/刷新后，迟到的反解析回调不能把旧地址写回来
+    private var geocodeGeneration = 0
     /// 定位超时保护：30 秒还没拿到好 fix 就停，拿当时最准的 fix 用，不让 GPS 一直空转
     private var updateStopTimer: Timer?
 
@@ -75,15 +104,37 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         updateStopTimer?.invalidate()
         updateStopTimer = nil
         manager.stopUpdatingLocation()
+        // 回前台算新会话：旧 fix/旧地址到时清掉重定位，在途反解析作废
+        sessionActive = false
+        geocodeGeneration += 1
     }
 
     @objc private func appWillEnterForeground() {
         guard wantsUpdates else { return }
+        guard ScannerModuleGate.shared.isActive else {
+            resumeOnModuleReturn = true
+            return
+        }
         beginUpdates()
+    }
+
+    /// 新会话清场：忘掉上一轮最优 fix 与旧地址，等新 fix 重新解析
+    private func clearSessionState() {
+        bestLocation = nil
+        bestGeocodedAccuracy = nil
+        lastGeocodeAttempt = nil
+        currentAddress = nil
+        currentArea = nil
+        currentAccuracy = nil
+        geocodeGeneration += 1
     }
 
     /// 真正开定位的唯一入口：开硬件更新 + 挂 30 秒超时保护
     private func beginUpdates() {
+        if !sessionActive {
+            clearSessionState()
+            sessionActive = true
+        }
         wantsUpdates = true
         manager.startUpdatingLocation()
         updateStopTimer?.invalidate()
@@ -94,11 +145,22 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     /// 开始定位（已授权则直接更新，未授权则弹出系统授权请求）
     func startUpdating() {
+        // 不在扫码模块时不启动、不弹授权框；记下意图，切回模块再开始
+        guard ScannerModuleGate.shared.isActive else {
+            wantsUpdates = true
+            resumeOnModuleReturn = true
+            return
+        }
+        resumeOnModuleReturn = false
         if manager.authorizationStatus == .notDetermined {
+            // 先记下意图：授权回调只在用户确实请求过时才启动
+            wantsUpdates = true
             manager.requestWhenInUseAuthorization()
         } else if manager.authorizationStatus == .authorizedWhenInUse
                     || manager.authorizationStatus == .authorizedAlways {
             beginUpdates()
+        } else {
+            wantsUpdates = false
         }
     }
 
@@ -112,16 +174,17 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     func stopUpdating() {
         wantsUpdates = false
+        sessionActive = false
+        geocodeGeneration += 1
         updateStopTimer?.invalidate()
         updateStopTimer = nil
         manager.stopUpdatingLocation()
     }
 
-    /// 强制重新定位：忘掉之前的最优 fix，下一次好 fix 立即重新解析（「选择位置」里的刷新用）
+    /// 强制重新定位：忘掉之前的最优 fix 与旧地址，下一次好 fix 立即重新解析（「选择位置」里的刷新用）
     func requestRefresh() {
-        bestLocation = nil
-        bestGeocodedAccuracy = nil
-        lastGeocodeAttempt = nil
+        clearSessionState()
+        sessionActive = false
         startUpdating()
     }
 
@@ -130,8 +193,19 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         isAuthorized = status == .authorizedWhenInUse || status == .authorizedAlways
+        // 不无条件启动：只有用户确实请求过定位（wantsUpdates）才开；
+        // 在其它模块里授权状态变化更不能把 GPS 拉起来
         if isAuthorized {
-            beginUpdates()
+            if wantsUpdates {
+                if ScannerModuleGate.shared.isActive {
+                    beginUpdates()
+                } else {
+                    resumeOnModuleReturn = true
+                }
+            }
+        } else if status == .denied || status == .restricted {
+            wantsUpdates = false
+            resumeOnModuleReturn = false
         }
     }
 
@@ -182,8 +256,9 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         // 原先的 MKReverseGeocodingRequest 是 iOS 26 新增 API，用 iOS 18 SDK（Xcode 16.x）编译时
         // 该符号根本不存在，#available 也无法兜底，会导致真机构建直接失败。
         let geocoder = CLGeocoder()
+        let generation = geocodeGeneration
         geocoder.reverseGeocodeLocation(location) { [weak self] placemarks, error in
-            guard let self = self else { return }
+            guard let self = self, generation == self.geocodeGeneration else { return }
             if let error = error {
                 dlog("逆地理失败: \(error.localizedDescription)")
                 return
@@ -192,6 +267,7 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             let address = self.formatAddress(placemark)
             self.bestGeocodedAccuracy = location.horizontalAccuracy
             DispatchQueue.main.async {
+                guard generation == self.geocodeGeneration else { return }
                 self.currentAddress = address
                 self.currentArea = Self.areaText(placemark)
             }
