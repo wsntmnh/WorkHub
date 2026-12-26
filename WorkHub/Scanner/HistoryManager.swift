@@ -17,6 +17,14 @@ class HistoryManager: ObservableObject {
 
     @Published var records: [ScanRecord] = []
 
+    /// 删除墓碑：启动读库在后台跑，读到的快照可能包含用户刚删掉的记录
+    /// （先扫码写入、快照读到、随后删除，合并时又把快照里的那条加回来）。
+    /// 删过的 id 记在这里，启动合并时过滤掉，不复活。
+    private var deletedRecordIDs: Set<UUID> = []
+    /// 启动合并是否已完成；完成前清空全部时，整份启动快照都作废
+    private var loadMergeDone = false
+    private var clearedBeforeLoadMerge = false
+
     private lazy var store = RecordStore.shared
 
     private init() {
@@ -49,12 +57,16 @@ class HistoryManager: ObservableObject {
         return loaded
     }
 
-    /// 合并后台读到的记录：加载期间用户可能已经扫码写入，按 id 去重后按时间排序
+    /// 合并后台读到的记录：加载期间用户可能已经扫码写入，按 id 去重后按时间排序；
+    /// 加载期间删掉的（墓碑）/清空过的记录不许被快照复活
     private func mergeLoadedRecords(_ loaded: [ScanRecord]) {
-        guard !loaded.isEmpty else { return }
+        loadMergeDone = true
+        guard !loaded.isEmpty, !clearedBeforeLoadMerge else { return }
         let existing = Set(records.map { $0.id })
         var merged = records
-        merged.append(contentsOf: loaded.filter { !existing.contains($0.id) })
+        merged.append(contentsOf: loaded.filter {
+            !existing.contains($0.id) && !deletedRecordIDs.contains($0.id)
+        })
         merged.sort { $0.timestamp > $1.timestamp }
         records = merged
     }
@@ -79,6 +91,7 @@ class HistoryManager: ObservableObject {
     }
 
     func removeRecord(id: UUID) {
+        deletedRecordIDs.insert(id)
         records.removeAll { $0.id == id }
         store.delete(id: id)
     }
@@ -88,6 +101,8 @@ class HistoryManager: ObservableObject {
     }
 
     func clearAllRecords() {
+        deletedRecordIDs.formUnion(records.map { $0.id })
+        if !loadMergeDone { clearedBeforeLoadMerge = true }
         records.removeAll()
         store.deleteAll()
     }
@@ -139,7 +154,8 @@ class HistoryManager: ObservableObject {
     /// 批量导入（来自备份文件恢复），大备份不卡主线程：
     /// 去重合并 + 写库在后台做，records 只在主线程一次性发布；
     /// 导入期间新扫的记录按 id 并回来，不会被覆盖。
-    /// 去重口径：内容 + 方向都相同才视为重复；保留原有时间。
+    /// 去重口径：id 相同，或内容 + 方向 + 时间都相同，才视为重复；
+    /// 同一车架号不同时间扫的记录是两条真实记录，不能被导入合并吞掉。
     func importRecordsAsync(_ incoming: [ScanRecord],
                             completion: @escaping (_ added: Int, _ duplicates: Int) -> Void) {
         // 先回主线程拿 records 快照，再去后台合并，避免后台读 @Published 与主线程写撞车
@@ -155,13 +171,18 @@ class HistoryManager: ObservableObject {
                 var addedRecords: [ScanRecord] = []
                 // 用集合判重：逐条线性扫描导入几千条会明显卡住
                 var seen = Set<String>()
-                for item in snapshot { seen.insert("\(item.content)|\(item.direction?.rawValue ?? "")") }
+                var seenIDs = Set<UUID>()
+                for item in snapshot {
+                    seen.insert("\(item.content)|\(item.direction?.rawValue ?? "")|\(item.timestamp.timeIntervalSince1970)")
+                    seenIDs.insert(item.id)
+                }
                 for item in incoming {
-                    let key = "\(item.content)|\(item.direction?.rawValue ?? "")"
-                    if !seen.insert(key).inserted {
+                    let key = "\(item.content)|\(item.direction?.rawValue ?? "")|\(item.timestamp.timeIntervalSince1970)"
+                    if seenIDs.contains(item.id) || !seen.insert(key).inserted {
                         duplicates += 1
                         continue
                     }
+                    seenIDs.insert(item.id)
                     addedRecords.append(item)
                 }
                 if !addedRecords.isEmpty {
