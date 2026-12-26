@@ -99,6 +99,12 @@ struct ScannerContentView: View {
     /// 提示隐藏与解锁各用一个代次：照片保存失败的迟到提示不能顶掉下一单的解锁定时器
     @State private var copyToastGeneration = 0
     @State private var copyUnlockGeneration = 0
+    /// 相册识别代次：每次选图 +1，相机扫码/手动拍照开始也 +1 作废在途相册结果，
+    /// 迟到的相册结果不能顶掉当前方向选择/拍照/预览流程
+    @State private var albumRecognitionGeneration = 0
+    /// 预览代次：每进一次预览 +1、关预览 +1；保存回调只认发起时的代次，
+    /// 保存中重扫/下一单预览不会被上一单的保存回调关掉或重复保存
+    @State private var previewGeneration = 0
 
     var body: some View {
         ZStack {
@@ -262,8 +268,10 @@ struct ScannerContentView: View {
                 // 「历史」已移到设置页，底部只保留相册 / 拍照 / 手电筒三个高频操作
                 HStack(spacing: 44) {
                     Button(action: {
-                        // 拍照/选方向进行中不进相册，避免相册结果和回来的照片互相顶掉
-                        guard photoCapturePurpose == .none, pendingDirectionRecordID == nil else { return }
+                        // 拍照/选方向/预览保存进行中不进相册，避免相册结果和回来的照片互相顶掉
+                        guard photoCapturePurpose == .none, pendingDirectionRecordID == nil,
+                              !showDirectionPicker, !showPreview, !showManualVINConfirm,
+                              !isSavingPhoto else { return }
                         showImagePicker = true
                     }) {
                         VStack(spacing: 6) {
@@ -794,8 +802,22 @@ struct ScannerContentView: View {
               !showImagePicker,
               !showFullPhoto,
               !showTodaySummary,
+              !isSavingPhoto,
               photoCapturePurpose == .none else { return }
         scannerController?.resetScan()
+    }
+
+    /// 当前没有方向选择/拍照/预览（含保存中）流程，相册结果才可以落地
+    private var isAlbumFlowIdle: Bool {
+        pendingDirectionRecordID == nil && !showDirectionPicker
+            && !showPreview && !showManualVINConfirm && !isSavingPhoto
+            && photoCapturePurpose == .none
+    }
+
+    /// 相册识别回调是否仍是最新一次选图、且没有被相机新一单/手动拍照作废、
+    /// 当前也没有方向/拍照/预览流程在进行
+    private func isCurrentAlbumRecognition(_ generation: Int) -> Bool {
+        generation == albumRecognitionGeneration && isAlbumFlowIdle
     }
 
     /// 复制模式短暂提示：显示约 1.4 秒自动消失，不用点掉。
@@ -1018,8 +1040,18 @@ struct ScannerContentView: View {
     private func handleScanResult(result: String, symbology: String, source: ScanRecord.ScanSource = .camera) {
         // 已切走扫码模块的迟到结果：不入库、不复制、不拍照
         guard ScannerModuleGate.shared.isActive else { return }
-        // 上一单还没选完方向/看完预览时，新的扫描直接忽略，防止连拍顶掉预览
-        if source == .camera, pendingDirectionRecordID != nil { return }
+        if source == .camera {
+            // 相机新一单开始：在途的相册识别结果整条作废，迟到也不能顶掉这一单
+            albumRecognitionGeneration += 1
+            // 上一单还没选完方向/拍完照片/看完预览（含保存中）时，新的扫描直接忽略，
+            // 防止连拍顶掉方向选择/预览、或在保存回调前重复入库
+            guard pendingDirectionRecordID == nil, !showDirectionPicker,
+                  !showPreview, !showManualVINConfirm, !isSavingPhoto,
+                  photoCapturePurpose == .none else { return }
+        } else {
+            // 相册迟到结果：当前已有方向/拍照/预览流程时整条丢弃，不入库不弹提示
+            guard isAlbumFlowIdle else { return }
+        }
         scanThumb = nil
         // 只有车架号 OCR 通道才在整段文字里找 17 位 VIN；普通二维码/条码
         // （如 URL、商品码）里也可能恰好有 17 个字母数字，直接用 vinInText
@@ -1186,7 +1218,11 @@ struct ScannerContentView: View {
             withAnimation {
                 showSuccess = true
             }
+            // 延迟收提示只认本单代次：期间相机扫了新一单（代次已作废）时，
+            // 不能把新一单的成功提示关掉、更不能提前解锁
+            let generation = albumRecognitionGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard albumRecognitionGeneration == generation else { return }
                 withAnimation {
                     showSuccess = false
                 }
@@ -1361,6 +1397,10 @@ struct ScannerContentView: View {
 
     /// 进入照片预览
     private func showPreviewPhoto(_ image: UIImage) {
+        // 新预览新代次：上一单在途的保存回调从此作废，不关这一单、不改保存状态
+        previewGeneration += 1
+        isSavingPhoto = false
+        showManualVINConfirm = false
         previewImage = image
         // 预览期间暂停取景，省电降温；关闭预览时通过 resetScan 恢复
         scannerController?.pauseCapture()
@@ -1433,6 +1473,7 @@ struct ScannerContentView: View {
 
     // MARK: - 保存预览照片前：手动拍照且开关开时，先确认剪贴板车架号再保存
     private func confirmSavePreviewPhoto(image: UIImage) {
+        guard showPreview, !isSavingPhoto else { return }
         guard manualPhotoPreview, settings.manualPhotoVIN else {
             savePreviewPhoto(image: image)
             return
@@ -1449,7 +1490,7 @@ struct ScannerContentView: View {
 
     /// 确认添加车架号：用拍照原图重绘水印（带车架号），与扫码自动拍照的水印样式一致
     private func addVINAndSavePreviewPhoto() {
-        guard let image = previewImage else { return }
+        guard showPreview, !isSavingPhoto, let image = previewImage else { return }
         if let raw = pendingRawPhoto, let rawImage = UIImage(data: raw),
            let redone = scannerController?.watermarked(rawImage, content: manualVINToConfirm, direction: nil) {
             savePreviewPhoto(image: redone)
@@ -1516,10 +1557,16 @@ struct ScannerContentView: View {
 
     // MARK: - 保存预览照片
     private func savePreviewPhoto(image: UIImage) {
+        // 保存中重复点保存/确认添加直接忽略，同一张不重复存进相册
+        guard showPreview, !isSavingPhoto else { return }
+        let generation = previewGeneration
         isSavingPhoto = true
         savePhotoToLibrary(image: image,
                            metadata: scannerController?.lastPhotoMetadata ?? [:],
                            diagnostic: scannerController?.lastCaptureDiagnostic ?? "") { success, message in
+            // 迟到回调只认发起时的预览代次：已是下一单预览时不关它、
+            // 不清它的保存状态、不在它上面弹上一单的保存失败
+            guard previewGeneration == generation, showPreview else { return }
             isSavingPhoto = false
             if success {
                 dismissPreview()
@@ -1582,7 +1629,12 @@ struct ScannerContentView: View {
 
     // MARK: - 关闭预览，恢复扫描
     private func dismissPreview() {
+        // 保存中不许重新扫描：先解锁连扫、保存回调再回来关预览，
+        // 会关掉下一单的预览并在方向未选时解锁造成重复入库。等保存结束再关。
+        guard !isSavingPhoto else { return }
+        previewGeneration += 1
         manualPhotoPreview = false
+        showManualVINConfirm = false
         withAnimation {
             showPreview = false
             previewImage = nil
@@ -1615,8 +1667,12 @@ struct ScannerContentView: View {
     /// 直接拍照：暂停扫码识别（相机保持运行），预览关闭后由 resetScan 恢复
     private func takeManualPhoto() {
         guard let controller = scannerController else { return }
-        // 已有照片在拍/方向未选时不叠加手动拍照，避免用途被顶掉
-        guard photoCapturePurpose == .none, pendingDirectionRecordID == nil, !showPreview else { return }
+        // 已有照片在拍/方向未选/预览保存中时不叠加手动拍照，避免用途被顶掉
+        guard photoCapturePurpose == .none, pendingDirectionRecordID == nil,
+              !showPreview, !showDirectionPicker, !showManualVINConfirm,
+              !isSavingPhoto else { return }
+        // 手动拍照开始：在途的相册识别结果作废，迟到不能顶掉这次拍照预览
+        albumRecognitionGeneration += 1
         photoCapturePurpose = .manual
         directionResolvedWhileCapturing = false
         discardArrivingPhoto = false
@@ -1627,6 +1683,11 @@ struct ScannerContentView: View {
     private func processImage(_ image: UIImage) {
         // 记下发起时的模块代次：识别在后台跑，回调时切走过模块就整条作废
         let generation = ScannerModuleGate.shared.generation
+        // 相册代次：新选图作废上一次在途识别；相机扫码/手动拍照开始也会作废它。
+        // 当前已有方向/拍照/预览流程时不启动识别，免得结果回来顶掉当前流程
+        albumRecognitionGeneration += 1
+        let albumGeneration = albumRecognitionGeneration
+        guard isAlbumFlowIdle else { return }
         guard let cgImage = image.cgImage else {
             showError(message: "无法读取图片")
             return
@@ -1662,7 +1723,10 @@ struct ScannerContentView: View {
             do {
                 try handler.perform([request])
                 DispatchQueue.main.async {
-                    guard ScannerModuleGate.shared.isCurrent(generation) else { return }
+                    // 模块切走、已被新选图/相机新一单作废、或当前已有方向/拍照/预览
+                    // 流程时，迟到的相册结果整条丢弃，不顶掉当前流程
+                    guard ScannerModuleGate.shared.isCurrent(generation),
+                          self.isCurrentAlbumRecognition(albumGeneration) else { return }
                     let observations = (request.results ?? [])
                         .filter { $0.payloadStringValue != nil }
                     // 一张图可能有多处码（货架、包装照常见）：优先取识别框面积最大的那个，
@@ -1678,12 +1742,14 @@ struct ScannerContentView: View {
                         let symbology = CodeSymbologyName.vision(result.symbology)
                         self.handleScanResult(result: payload, symbology: symbology, source: .photoLibrary)
                     } else {
-                        self.recognizeVIN(image: image, source: .photoLibrary, generation: generation)
+                        self.recognizeVIN(image: image, source: .photoLibrary,
+                                          generation: generation, albumGeneration: albumGeneration)
                     }
                 }
             } catch {
                 DispatchQueue.main.async {
-                    guard ScannerModuleGate.shared.isCurrent(generation) else { return }
+                    guard ScannerModuleGate.shared.isCurrent(generation),
+                          self.isCurrentAlbumRecognition(albumGeneration) else { return }
                     self.showError(message: "识别失败：\(error.localizedDescription)")
                 }
             }
@@ -1692,10 +1758,15 @@ struct ScannerContentView: View {
 
     // MARK: - 车架号（钢印 / 铭牌）识别
     private func recognizeVIN(image: UIImage, source: ScanRecord.ScanSource,
-                              generation: Int = ScannerModuleGate.shared.generation) {
+                              generation: Int = ScannerModuleGate.shared.generation,
+                              albumGeneration: Int? = nil) {
         VINOCR.recognizeVin(in: image) { vin in
-            // OCR 回调时已切走模块：不入库、不复制、不弹提示
+            // OCR 回调时已切走模块：不入库、不复制、不弹提示。
+            // 相册来源还要认相册代次 + 当前无方向/拍照/预览流程，迟到结果整条丢弃
             guard ScannerModuleGate.shared.isCurrent(generation) else { return }
+            if let albumGeneration {
+                guard self.isCurrentAlbumRecognition(albumGeneration) else { return }
+            }
             guard let vin else {
                 self.showError(message: source == .camera
                                ? "没识别到车架号，靠近一点、避开反光再试"
@@ -1708,6 +1779,16 @@ struct ScannerContentView: View {
     }
 
     private func handleVINRecognized(vin: String, image: UIImage?, source: ScanRecord.ScanSource) {
+        if source == .camera {
+            // 相机新一单作废在途相册结果；已有流程时不叠加
+            albumRecognitionGeneration += 1
+            guard pendingDirectionRecordID == nil, !showDirectionPicker,
+                  !showPreview, !showManualVINConfirm, !isSavingPhoto,
+                  photoCapturePurpose == .none else { return }
+        } else {
+            // 相册迟到结果不顶掉当前方向/拍照/预览流程
+            guard isAlbumFlowIdle else { return }
+        }
         let normalized = ScanRecord.vinInText(vin) ?? vin
         // 完整性校验：缺位 / 错字直接提示重扫，不入库
         if let reason = ScanRecord.incompleteReason(normalized) {
@@ -1756,7 +1837,10 @@ struct ScannerContentView: View {
             withAnimation { showDirectionPicker = true }
         } else {
             withAnimation { showSuccess = true }
+            // 延迟收提示只认本单代次，期间相机新一单不能被它关提示/提前解锁
+            let generation = albumRecognitionGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard self.albumRecognitionGeneration == generation else { return }
                 withAnimation { self.showSuccess = false }
                 self.resumeScanningIfSafe()
             }
@@ -1822,6 +1906,9 @@ struct PhotoPreviewView: View {
                             .background(Color.gray.opacity(0.3))
                             .cornerRadius(12)
                     }
+                    // 保存中禁用重新扫描：等保存回调关预览，避免回调关掉下一单
+                    .disabled(isSaving)
+                    .opacity(isSaving ? 0.5 : 1)
 
                     Button(action: onSave) {
                         HStack(spacing: 8) {
