@@ -22,38 +22,63 @@ final class BackupFileManager {
 
     // MARK: - 导出
 
-    func makeBackupData() -> Data? {
-        let snapshot = Snapshot(records: HistoryManager.shared.records,
+    private func makeBackupData(records: [ScanRecord]) -> Data? {
+        let snapshot = Snapshot(records: records,
                                 brands: RecordStore.shared.brandMap(),
                                 savedAt: Date(),
                                 settings: SettingsManager.shared.exportForBackup())
         return try? JSONEncoder().encode(snapshot)
     }
 
-    /// 生成可直接分享 / 存进「文件」App 的备份文件。
-    /// 有备份密码时加密成 .qrbackup（没有密码打不开）；没设密码时退回明文 .json。
-    /// 界面层会在导出前拦住让用户先设密码，所以正常流程一定是加密的。
-    func makeBackupFile() -> URL? {
-        guard let jsonData = makeBackupData() else { return nil }
+    /// 生成可直接分享 / 存进「文件」App 的加密备份文件（后台执行）：
+    /// JSON 编码 + PBKDF2 加密都很吃 CPU，放主线程会卡住界面。
+    /// 没设备份密码或加密失败一律回调 nil 报错，绝不降级成明文 .json
+    /// 落到临时目录（界面层导出前也会先拦住让用户设密码）。
+    /// completion 在主线程回调。
+    func makeBackupFileAsync(completion: @escaping (URL?) -> Void) {
+        // records 快照在主线程拿，避免后台读 @Published 与主线程写撞车
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { completion(nil); return }
+            let records = HistoryManager.shared.records
+            DispatchQueue.global(qos: .userInitiated).async {
+                let url = self.makeBackupFile(records: records)
+                DispatchQueue.main.async { completion(url) }
+            }
+        }
+    }
+
+    private func makeBackupFile(records: [ScanRecord]) -> URL? {
+        guard let password = BackupPasswordStore.password,
+              let jsonData = makeBackupData(records: records),
+              let encrypted = BackupCrypto.encrypt(jsonData, password: password) else {
+            return nil
+        }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmm"
         let stamp = formatter.string(from: Date())
-        let fileName: String
-        let data: Data
-        if let password = BackupPasswordStore.password,
-           let encrypted = BackupCrypto.encrypt(jsonData, password: password) {
-            fileName = "QRScanner-备份-\(stamp).qrbackup"
-            data = encrypted
-        } else {
-            fileName = "QRScanner-备份-\(stamp).json"
-            data = jsonData
-        }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QRScanner-备份-\(stamp).qrbackup")
+        // 写新文件前清掉临时目录里旧的备份残留（含历史版本留下的明文 .json）
+        Self.cleanupTempBackups(except: url)
         do {
-            try data.write(to: url, options: .atomic)
+            try encrypted.write(to: url, options: .atomic)
             return url
         } catch {
             return nil
+        }
+    }
+
+    /// 删除临时目录里的备份文件残留（导出完成/下次导出前调用）。
+    /// 备份含全部记录与设置，明文残留尤其不能留在临时目录里。
+    static func cleanupTempBackups(except keep: URL? = nil) {
+        let dir = FileManager.default.temporaryDirectory
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names
+        where name.hasPrefix("QRScanner-备份-")
+            && (name.hasSuffix(".qrbackup") || name.hasSuffix(".json")) {
+            let url = dir.appendingPathComponent(name)
+            if let keep, url.path == keep.path { continue }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
