@@ -593,7 +593,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                     && (snapshot?["signature"] ?? "") == baseline
                     && self.offlineFillSucceededToken == scanToken
                     && (self.offlineFillSucceededAt.map {
-                            Date().timeIntervalSince($0) >= 2.8
+                            Date().timeIntervalSince($0) >= 1.2
                         } ?? false)
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
@@ -871,7 +871,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             }
             if (clicked['开始驳运']) return 'confirmed';
             if (acted) { lastActionAt = waited; }
-            if (waited - lastActionAt > 3500 && (clicked['确认'] || clicked['选择'])) break;
+            if (waited - lastActionAt > 1200 && (clicked['确认'] || clicked['选择'])) break;
             if (!clicked['确认'] && !clicked['选择'] && waited > 3000) break;
             await sleep(60);
             waited += 60;
