@@ -845,6 +845,15 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 && ['text','search','tel',''].indexOf(itype) < 0) return false;
             if (isNonVinInput(el)) return false;
             if (vinHintText(el).indexOf('VIN') >= 0) return true;
+            // 维护页「请输入VIN查询」：占位在祖先容器子元素上，
+            // 容器输入框数/高度不合旧条件时仍认 VIN 框。
+            var anc = el.parentElement;
+            for (var ad = 0; ad < 6 && anc; ad++) {
+              var atxt = ((anc.textContent || '') + '').replace(/\s+/g, '');
+              if (atxt.indexOf('请输入VIN') >= 0 && atxt.length <= 40
+                  && !hasNonVinHint(atxt)) return true;
+              anc = anc.parentElement;
+            }
             // uni-app: placeholder 在 uni-input 组件属性或
             // .uni-input-placeholder 占位 div 上，内层 input 无 placeholder。
             // 只认单框容器，多框表单里别行的 VIN 标签不算本框。
@@ -1243,9 +1252,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 if (ctxt.indexOf('请输入VIN') < 0 && cph.indexOf('VIN') < 0) continue;
                 if (hasNonVinHint(ctxt) || hasNonVinHint(cph)) continue;
                 var cr = cand[ci].getBoundingClientRect();
-                if (cr.height > 0 && cr.height <= 100
+                if (cr.height > 0 && cr.height <= 160
                     && cy >= cr.top - 10 && cy <= cr.bottom + 10
-                    && cx >= cr.left - 160 && cx <= cr.right + 64) {
+                    && cx >= cr.left - 160) {
                   el = cand[ci]; break;
                 }
               }
