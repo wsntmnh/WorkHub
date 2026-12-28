@@ -593,7 +593,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                     && (snapshot?["signature"] ?? "") == baseline
                     && self.offlineFillSucceededToken == scanToken
                     && (self.offlineFillSucceededAt.map {
-                            Date().timeIntervalSince($0) >= 1.2
+                            Date().timeIntervalSince($0) >= 2.8
                         } ?? false)
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
@@ -605,7 +605,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                     continue
                 }
                 // 等本次填入/自动点确认结束；填入失败时监听会被取消。
+                var fillWaitTicks = 0
                 while self.offlineFillSucceededToken != scanToken {
+                    fillWaitTicks += 1
+                    if fillWaitTicks > 200 { return }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     if Task.isCancelled { return }
                     guard self.offlineScanToken == scanToken,
@@ -637,7 +640,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int,
                                                     transferTitle: String = "下线驳运") {
         Task { @MainActor [weak self] in
-            for _ in 0..<80 {
+            for _ in 0..<160 {
                 guard let self,
                       self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled else { return }
@@ -710,7 +713,26 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             return true;
           }
           var allDocs = docs(document, []);
-          var isNoPlan = (document.body.innerText||'').indexOf('无计划移位') >= 0;
+          var bodyText = (document.body.innerText||'');
+          var isNoPlan = bodyText.indexOf('无计划移位') >= 0;
+          // 阶段隔离：开始驳运只在驳运页自动点；扫描页只选择/确认；
+          // 查询/检查页只确认；无计划只确认一次。
+          var isTransfer = !isNoPlan && (bodyText.indexOf('下线驳运') >= 0 || bodyText.indexOf('入库驳运') >= 0);
+          var isScanPage = bodyText.indexOf('下线扫描') >= 0 || bodyText.indexOf('入库扫描') >= 0;
+          var isQueryPage = !isTransfer && !isScanPage && (bodyText.indexOf('库存查询') >= 0 || bodyText.indexOf('入库检查') >= 0 || bodyText.indexOf('车辆查询') >= 0);
+          var startHref = location.href;
+          function isNonVinBox(el){
+            if (!el) return true;
+            var ph = (el.getAttribute && el.getAttribute('placeholder')) || '';
+            if (/库位|库区|库道|目的/.test(ph)) return true;
+            var cur = el.parentElement;
+            for (var i = 0; i < 3 && cur; i++) {
+              var t = ((cur.innerText || cur.textContent || '') + '').trim();
+              if (t.length <= 40 && /目的库区|目的库道|目的库位|电检库位/.test(t)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
           var target = null;
           // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
           for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
@@ -722,22 +744,15 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           }
           for (var d = 0; d < allDocs.length && !target && !isNoPlan; d++) {
             var marked = allDocs[d].querySelector('[data-vwms-target]');
-            if (usable(marked)) target = marked;
+            if (usable(marked) && !isNonVinBox(marked)) target = marked;
           }
           if (!target) {
             for (var d2 = 0; d2 < allDocs.length && !target && !isNoPlan; d2++) {
               var a = allDocs[d2].activeElement;
-              if (usable(a)) target = a;
+              if (usable(a) && !isNonVinBox(a)) target = a;
             }
           }
-          if (!target) {
-            for (var d3 = 0; d3 < allDocs.length && !target && !isNoPlan; d3++) {
-              var list = allDocs[d3].querySelectorAll('input, textarea, [contenteditable="true"]');
-              for (var i = 0; i < list.length; i++) {
-                if (usable(list[i])) { target = list[i]; break; }
-              }
-            }
-          }
+          // 多框不猜第一个（同步鸿讯）：找不到 VIN/标记/聚焦框就报 nofield。
           if (!target) return 'nofield';
           function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
           function normText(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
@@ -781,10 +796,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 var node = el;
                 for (var up = 0; up < 6 && node; up++) {
                   var t = normText(node.innerText || node.textContent || '');
+                  if (t.length <= 300 && /失败|错误|异常|过期|删除|不存在|无权限/.test(t)) { matched = false; break; }
                   if (t.indexOf(v) >= 0) { matched = true; break; }
+                  if (t.length <= 300 && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0)) { matched = true; break; }
                   node = node.parentElement;
                 }
               }
+              if (matchVin && !matched) continue;
               if (!best || (matched && !bestMatch) || (matched === bestMatch && area < bestArea)) {
                 best = el; bestArea = area; bestMatch = matched;
               }
@@ -795,9 +813,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             var r = el.getBoundingClientRect();
             var x = r.left + r.width / 2, y = r.top + r.height / 2;
             var win = el.ownerDocument.defaultView || window;
-            // 事件收敛为 pointerdown/pointerup/click：原先指针+鼠标+
-            // 触摸+click 全派发，页面同时监听 touch/click 时会重复触发。
-            ['pointerdown','pointerup','click']
+            // 只发 click 一次：pointer+click 双监听页面会双触发。
+            ['click']
               .forEach(function(type){
                 var ev = null;
                 try {
@@ -817,36 +834,25 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               });
           }
           // 填入前记录已有「确认」集合，之后只点新出现的确认。
-          var autoNames = ['确认', '选择', '开始驳运'];
+          var autoNames = isNoPlan ? ['确认'] : (isTransfer ? ['确认','选择','开始驳运'] : (isQueryPage ? ['确认'] : ['确认','选择']));
           var preExistingConfirms = namedButtons(autoNames);
           var preConfirmSigs = preExistingConfirms.map(confirmSig);
           var __oldIM = target.getAttribute('inputmode'); target.setAttribute('inputmode','none');
           target.focus();
-          if (target.isContentEditable) {
-            target.textContent = v;
-          } else {
-            var proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-            if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
-          }
-          target.dispatchEvent(new Event('input', {bubbles: true}));
-          if (!isNoPlan) target.dispatchEvent(new Event('change', {bubbles: true}));
-          // 模拟回车 + 失焦，促使页面按 VIN 自动查询加载结果。
-          // 只发按键事件，不点任何提交/确认按钮。
-          var win = target.ownerDocument.defaultView || window;
-          (isNoPlan ? [] : ['keydown', 'keypress', 'keyup']).forEach(function(type){
-            var ev;
-            try {
-              ev = new win.KeyboardEvent(type, {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true});
-            } catch(e) {
-              ev = target.ownerDocument.createEvent('Event');
-              ev.initEvent(type, true, true);
-              ev.key = 'Enter';
+          var curVal = target.isContentEditable ? (target.textContent || '') : (target.value || '');
+          var alreadySame = curVal.replace(/\s+/g,'').toUpperCase() === v.replace(/\s+/g,'').toUpperCase();
+          if (!alreadySame) {
+            if (target.isContentEditable) {
+              target.textContent = v;
+            } else {
+              var proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+              var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
             }
-            try { Object.defineProperty(ev, 'keyCode', {value: 13}); } catch(e) {}
-            try { Object.defineProperty(ev, 'which', {value: 13}); } catch(e) {}
-            target.dispatchEvent(ev);
-          });
+            // 单 input 事件（同安卓方案）：change/Enter/blur 多处提交会重复。
+            try { target.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: v})); }
+            catch(e) { target.dispatchEvent(new Event('input', {bubbles: true})); }
+          }
           target.blur();
           if (__oldIM === null) target.removeAttribute('inputmode'); else target.setAttribute('inputmode', __oldIM);
           target.removeAttribute('data-vwms-target');
@@ -857,20 +863,21 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           // 每种只点一次，token 防连扫重复；不点提交/保存。
           var clicked = {};
           var waited = 0, lastActionAt = 0;
-          while (waited <= 10000) {
+          while (waited <= 6000) {
             if (window.__vwmsFillToken !== fillToken) return 'superseded';
+            if (location.href !== startHref) return (clicked['确认'] || clicked['选择'] || clicked['开始驳运']) ? 'confirmed' : 'filled';
             var acted = false;
             // 无计划移位：只点「确认」一次，禁用「选择/开始驳运」自动点击。
-            if (!isNoPlan && !clicked['选择']) {
+            if (!isNoPlan && !isQueryPage && !clicked['选择']) {
               var sel = newNamedButton(['选择'], preExistingConfirms, preConfirmSigs, true);
               if (sel) { tapEl(sel); clicked['选择'] = true; acted = true; }
             }
-            if (!isNoPlan && !acted && clicked['选择'] && !clicked['开始驳运']) {
+            if (isTransfer && !acted && clicked['选择'] && !clicked['开始驳运']) {
               var start = newNamedButton(['开始驳运'], preExistingConfirms, preConfirmSigs, true);
               if (start) { tapEl(start); clicked['开始驳运'] = true; acted = true; }
             }
             if (!acted && !clicked['确认'] && !clicked['选择']) {
-              var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, false);
+              var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, true);
               if (btn) { tapEl(btn); clicked['确认'] = true; acted = true;
                 // 无计划移位点完确认立即停，不再轮询等后续按钮。
                 if (isNoPlan) return 'confirmed'; }
@@ -963,6 +970,11 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             return
         }
         isQuickNavigating = true
+        // 原生超时兜底：JS 不回调也不永久忙。
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            if !Task.isCancelled { self?.isQuickNavigating = false }
+        }
         showToast("正在打开\(child)…")
         let body = """
         function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
@@ -1063,8 +1075,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var r = el.getBoundingClientRect();
           var x = r.left + r.width / 2;
           var y = r.top + r.height / 2;
-          var seq = ['pointerdown', 'mousedown', 'touchstart',
-                     'pointerup', 'mouseup', 'touchend', 'click'];
+          var seq = ['click'];
           for (var i = 0; i < seq.length; i++) fire(el, seq[i], x, y);
         }
         // 目标及向上 3 层祖先逐层真实点击；每层点完轮询 check，
@@ -1108,12 +1119,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               depth++;
             }
           } catch(e) {}
-          chain = chain.slice(0, 7);
+          chain = chain.slice(0, 4);
           for (var i = 0; i < chain.length; i++) {
             fireTap(chain[i]);
             if (check()) return true;
             var waited = 0;
-            while (waited < 400) {
+            while (waited < 900) {
               await sleep(40);
               waited += 40;
               if (check()) return true;
@@ -1259,7 +1270,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         }
         function arrived(){
           if (viaParent) return navTitle() === norm(child);
-          return navTitle() === norm(child) || (hasVinInput() && !!findChild());
+          return navTitle() === norm(child);
         }
         // 路由记忆直达：已记住目标页 URL 时直接跳，轮询确认到达；
         // 跳不过去（路由失效/被登录拦截）再落回下面的模拟点击。
@@ -1286,7 +1297,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           if (arrived()) return 'ok';
           // hash 跳转通常几百毫秒内到达；等不到再落回模拟点击，
           // 不再干等满 3 秒（hash 已相同说明路由没变，更应早落回）。
-          var routeTimeout = hashOnly ? 800 : 2000;
+          var routeTimeout = hashOnly ? 2000 : 2000;
           var routeWaited = 0;
           while (routeWaited < routeTimeout) {
             await sleep(40);
@@ -1330,7 +1341,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             }
           }
           // 已在操作页（有 VIN 输入框且子项文字是标题）：直接算到达。
-          if (!viaParent && hasVinInput() && findChild() && !findText(parent)) return 'ok';
+          if (!viaParent && navTitle() === norm(child)) return 'ok';
           // 已在二级页（子项直接可见）：真实点击子项，页面变化算成功。
           var childEl = findChild();
           // 二级页标题就是一级模块名，所以子项可见时优先点子项。
