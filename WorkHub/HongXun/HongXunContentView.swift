@@ -574,6 +574,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 不挡本次回填自己的 focus（否则 insertText 落在失焦框上）。
           window.__vwmsProgramFocus = true;
           if (win !== window) win.__vwmsProgramFocus = true;
+          var __oldIM = target.getAttribute('inputmode'); try { target.setAttribute('inputmode','none'); } catch(e) {}
           try { target.focus(); } catch(e) {}
           window.__vwmsProgramFocus = false;
           if (win !== window) win.__vwmsProgramFocus = false;
@@ -650,6 +651,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             target.dispatchEvent(ev);
           });
           try { target.blur(); } catch(e) {}
+          try { if (__oldIM === null) target.removeAttribute('inputmode'); else target.setAttribute('inputmode', __oldIM); } catch(e) {}
           try { target.dispatchEvent(new win.CustomEvent('blur', {bubbles:true, detail:{value:v}})); } catch(e) {}
           target.removeAttribute('data-vwms-target');
           if (!filled) return 'fillfailed';
@@ -1122,6 +1124,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             window.__vwmsLastFillAttemptEl = inp;
             window.__vwmsLastFillAttemptOk = false;
             window.__vwmsProgramFocus = true;
+            var __oldIM2 = inp.getAttribute('inputmode'); try { inp.setAttribute('inputmode','none'); } catch(err) {}
             try { inp.focus(); } catch(err) {}
             window.__vwmsProgramFocus = false;
             var ok = false;
@@ -1145,6 +1148,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             inp.dispatchEvent(new Event('change', {bubbles:true}));
             try { inp.blur(); } catch(err) {}
+            try { if (__oldIM2 === null) inp.removeAttribute('inputmode'); else inp.setAttribute('inputmode', __oldIM2); } catch(err) {}
             try { inp.dispatchEvent(new CustomEvent('blur', {bubbles:true, detail:{value:v}})); } catch(err) {}
             if (filled) {
               window.__vwmsLastAutoFillAt = Date.now();
