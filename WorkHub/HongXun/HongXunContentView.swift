@@ -83,6 +83,11 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     @Published var loadError: String?
     @Published var toast: String?
     @Published var pendingExternalURL: URL?
+    /// 扫码页由 model 直接驱动：旧版靠 View 的 @State 闭包回调，
+    /// 视图重建后闭包可能指向已失效的 State 存储，点了没反应。
+    @Published var showingScanner = false
+    /// 鸿讯点框检测显示（底部小条，不挡操作）：最近一次点按判定。
+    @Published var vinTapDiag = "鸿讯检测：等待点 VIN 框（右半框扫码）"
     @Published var savedUsername: String?
     /// 扫码记录（只存本机 UserDefaults，不上传）：完整车架号、
     /// 后 6 位、时间、当时页面/功能、识别方式。最多保留 1000 条。
@@ -696,8 +701,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
 
     // MARK: 点 VIN 框自动扫码
 
-    /// 注入网页：VIN 框右侧红框区（框 rect 右 28%，无框时屏幕
-    /// 0.72 兜底）点按拦截网页慢扫码、开原生扫码；点进输入框左侧
+    /// 注入网页：VIN 框右侧红框区（框 rect 右半框，无框时屏幕
+    /// 0.50 兜底）点按拦截网页慢扫码、开原生扫码；点进输入框左侧
     /// 自动填车架号（当前页 VIN 优先于上次扫描），不开扫码不弹键盘；
     /// 点到非 VIN 输入框（目的库区/库道/库位/电检库位等）直接放行。
     /// 扫码取消后下一次点框放行手动输入（10 秒内有效、消费一次）。
@@ -916,7 +921,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           // 事件委托挂 document（capture）：不绑单个元素，
           // SPA 重渲染换掉输入框也不失效。同水平带收紧 ±10，
-          // 右侧图标区须落在 VIN 框右 28%（或框外 64px 内图标）。
+          // 右侧图标区须落在 VIN 框右半框（或框外 64px 内图标）。
           function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
             function inBand(r){
@@ -971,7 +976,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               var sameBand = (typeof y === 'number')
                 && y >= ir2.top - 10 && y <= ir2.bottom + 10;
               var rightSide = (typeof x === 'number')
-                && x >= ir2.left + ir2.width * 0.72 && x <= ir2.right + 64;
+                && x >= ir2.left + ir2.width * 0.50 && x <= ir2.right + 64;
               if (sameBand && rightSide) return allInputs[j];
               if (iconish && sameBand && typeof x === 'number'
                   && x > ir2.right && x <= ir2.right + 64) return allInputs[j];
@@ -1140,6 +1145,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return filled;
           }
+          function diag(msg){
+            try { window.webkit.messageHandlers.hongxunCred.postMessage({type:'vinTapDiag', msg:msg}); } catch(err) {}
+          }
           function openScan(e, el){
             if (e) { e.preventDefault(); e.stopPropagation(); }
             try { if (el) el.blur(); } catch(err) {}
@@ -1164,7 +1172,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             return false;
           }
           function handle(target, e){
-            if (!window.__vwmsVinTapScanEnabled) return false;
+            if (!window.__vwmsVinTapScanEnabled) { diag('点框判定：扫码开关关'); return false; }
             // touchstart/touchend 没有 clientX，坐标在 touches 里，
             // 不取出来左边点按会被误判成红框区激活扫码。
             var cx = null, cy = null;
@@ -1191,7 +1199,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                   var fr = fel && fel.getBoundingClientRect
                     ? fel.getBoundingClientRect() : null;
                   if (fr && fr.width > 0
-                      && cx >= fr.left + fr.width * 0.72 && cx <= fr.right + 64) sel = fel;
+                      && cx >= fr.left + fr.width * 0.50 && cx <= fr.right + 64) sel = fel;
                 }
                 if (sel || labelBandMatch(target).scanVin) {
                   e.preventDefault(); e.stopPropagation();
@@ -1221,7 +1229,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var tapped = tappedInput(target);
             // 只对明确库位类框早退；VIN 识别不到时继续走占位/同带兜底，
             // 否则多框表单里点红框直接被吞、扫码打不开。
-            if (tapped && isNonVinInput(tapped)) return false;
+            if (tapped && isNonVinInput(tapped)) { diag('点框判定：库位框放行'); return false; }
             var bands = labelBandMatch(target);
             var el = findVinInput(target, cx, cy);
             // 占位文字兜底：右侧图标/占位 div 与输入框不在同一容器时，
@@ -1242,9 +1250,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 }
               }
             }
-            if (!el && !bands.scanVin) return false;
+            if (!el && !bands.scanVin) { diag('点框判定：没认出 VIN 框'); return false; }
             // 库位标签同带只在点按不在 VIN 框范围内时才放行；
-            // 点在 VIN 框（含右 28% 红框）上不被相邻库位行误伤。
+            // 点在 VIN 框（含右半框 红框）上不被相邻库位行误伤。
             if (bands.nonVin) {
               var elRect = el && el.getBoundingClientRect
                 ? el.getBoundingClientRect() : null;
@@ -1259,8 +1267,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 && (tapped.tagName === 'INPUT' || tapped.tagName === 'TEXTAREA')) {
               inp = tapped;
             }
-            // 红框区按 VIN 框 rect 右 28% 判定（扫VIN码行同理）；
-            // 无框可依时才用屏幕 0.72 兜底。框外右侧远处不拦截。
+            // 红框区按 VIN 框 rect 右半框 判定（扫VIN码行同理）；
+            // 无框可依时才用屏幕 0.50 兜底。框外右侧远处不拦截。
             var boxEl = el || inp;
             var rect = boxEl && boxEl.getBoundingClientRect
               ? boxEl.getBoundingClientRect() : null;
@@ -1268,12 +1276,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (typeof cx === 'number') {
               if (rect && rect.width > 0) {
                 if (cx > rect.right + 64) return false;
-                red = cx >= rect.left + rect.width * 0.72;
+                red = cx >= rect.left + rect.width * 0.50;
               } else {
-                red = cx >= window.innerWidth * 0.72;
+                red = cx >= window.innerWidth * 0.50;
               }
             }
             if (red) {
+              diag('点框判定：右半框，开扫码');
               // 点红框区是明确要扫码，取消后的手动放行不再保留。
               window.__vwmsSkipNextUntil = 0;
               return openScan(e, inp || el);
@@ -1281,7 +1290,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 点进输入框左侧：自动输入车架号（当前页 VIN 优先于
             // 上次扫描），不开扫码、不弹键盘。无真实输入框或无 VIN
             // 可填时放行不吞点击（手动输入/网页原流程）。
-            if (!inp || isNonVinInput(inp)) return false;
+            if (!inp || isNonVinInput(inp)) { diag('点框判定：左半框无真实输入框'); return false; }
             // 当前页优先：pageVin 返回 null 表示多车/校验不过，
             // 不填、也不拿上次扫描的车顶替，放行手动/红框扫码；
             // 返回 ''（页上无车）才用上次扫描 VIN。
@@ -1356,14 +1365,19 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     }
 
     func pushVinTapScanSetting() {
-        let flag = vinTapScanEnabled ? "true" : "false"
+        // 不只推开关：脚本若没装上（注入时机/跳转丢状态），
+        // 这里补装一次（installed 守卫防重复），再同步开关。
         webView.evaluateJavaScript(
-            "window.__vwmsVinTapScanEnabled = \(flag);", completionHandler: nil)
+            Self.vinTapScript(enabled: vinTapScanEnabled),
+            completionHandler: nil)
     }
 
     /// 网页点 VIN 框请求扫码：开关开且不重复时通知界面打开扫码页。
     func handleVinTapScanRequest() {
-        guard vinTapScanEnabled else { return }
+        guard vinTapScanEnabled else {
+            vinTapDiag = "鸿讯检测：收到扫码请求但开关关"
+            return
+        }
         let now = Date()
         // 原生硬抑制门只挡关闭动画杂散点按（约 0.45 秒）；软抑制
         // 不挡真实红框点按。悬浮扫码按钮不走这里。
@@ -1371,6 +1385,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
         lastVinTapScanAt = now
         vinTapScanActive = true
+        vinTapDiag = "鸿讯检测：已收到扫码请求，打开扫码页"
+        showingScanner = true
         onRequestScan?()
     }
 
@@ -2105,7 +2121,9 @@ extension HongXunWebViewModel: WKScriptMessageHandler {
               let type = body["type"] as? String else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if type == "vinTapScan" {
+            if type == "vinTapDiag", let msg = body["msg"] as? String {
+                self.vinTapDiag = "鸿讯检测：" + msg
+            } else if type == "vinTapScan" {
                 self.handleVinTapScanRequest()
             } else if type == "inside" {
                 self.autoLoginClickCount = 0
@@ -2680,7 +2698,6 @@ struct HongXunScannerView: UIViewControllerRepresentable {
 
 struct HongXunContentView: View {
     @StateObject private var model = HongXunWebViewModel()
-    @State private var showingScanner = false
     @State private var showingAccount = false
     @State private var showingRecords = false
     @State private var confirmingClearRecords = false
@@ -2720,18 +2737,28 @@ struct HongXunContentView: View {
                     .transition(.opacity)
             }
         }
+        .overlay(alignment: .bottom) {
+            Text(model.vinTapDiag)
+                .font(.caption2)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.65), in: Capsule())
+                .padding(.bottom, 8)
+                .allowsHitTesting(false)
+        }
         .animation(.easeInOut(duration: 0.2), value: model.toast)
-        .fullScreenCover(isPresented: $showingScanner) {
+        .fullScreenCover(isPresented: $model.showingScanner) {
             HongXunScannerView(
                 onScan: { value, method in
-                    showingScanner = false
+                    model.showingScanner = false
                     model.scanCompleted()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         model.fillScannedValue(value, method: method)
                     }
                 },
                 onCancel: {
-                    showingScanner = false
+                    model.showingScanner = false
                     model.scanCancelled()
                 }
             )
@@ -2739,9 +2766,6 @@ struct HongXunContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("WorkHub.requestScan"))) { note in
             if (note.userInfo?["index"] as? Int) == 3 { startScan() }
-        }
-        .onAppear {
-            model.onRequestScan = { showingScanner = true }
         }
         .sheet(isPresented: $showingAccount) {
             accountSheet
@@ -2948,7 +2972,7 @@ struct HongXunContentView: View {
 
     private func startScan() {
         model.markFocusedInput()
-        showingScanner = true
+        model.showingScanner = true
     }
 
     private func errorOverlay(_ error: String) -> some View {
