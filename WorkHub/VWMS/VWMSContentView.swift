@@ -840,7 +840,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var __oldIM = target.getAttribute('inputmode'); target.setAttribute('inputmode','none');
           target.focus();
           var curVal = target.isContentEditable ? (target.textContent || '') : (target.value || '');
-          var alreadySame = curVal.replace(/\s+/g,'').toUpperCase() === v.replace(/\s+/g,'').toUpperCase();
+          var alreadySame = curVal.replace(/\\s+/g,'').toUpperCase() === v.replace(/\\s+/g,'').toUpperCase();
           if (!alreadySame) {
             if (target.isContentEditable) {
               target.textContent = v;
