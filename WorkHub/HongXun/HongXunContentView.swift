@@ -545,12 +545,25 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           var preExistingConfirms = visibleConfirms();
           var preConfirmSigs = preExistingConfirms.map(confirmSig);
+          var startHref = location.href;
+          function confirmRelated(el){
+            var node = el;
+            for (var up = 0; up < 6 && node; up++) {
+              var t = normText(node.innerText || node.textContent || '');
+              if (t.length <= 300 && /失败|错误|异常|过期|删除|不存在|无权限/.test(t)) return false;
+              if (t.indexOf(v) >= 0) return true;
+              if (t.length <= 300 && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0)) return true;
+              node = node.parentElement;
+            }
+            return false;
+          }
           function newConfirmButton(){
             var best = null, bestArea = 0;
             var now = visibleConfirms();
             for (var i = 0; i < now.length; i++) {
               if (preExistingConfirms.indexOf(now[i]) >= 0) continue;
               if (preConfirmSigs.indexOf(confirmSig(now[i])) >= 0) continue;
+              if (!confirmRelated(now[i])) continue;
               var r = now[i].getBoundingClientRect();
               var area = r.width * r.height;
               if (!best || area < bestArea) { best = now[i]; bestArea = area; }
@@ -561,7 +574,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var r = el.getBoundingClientRect();
             var x = r.left + r.width / 2, y = r.top + r.height / 2;
             var win = el.ownerDocument.defaultView || window;
-            ['pointerdown', 'pointerup', 'click'].forEach(function(type){
+            ['click'].forEach(function(type){
               var ev = null;
               try {
                 if (type.indexOf('pointer') === 0 && win.PointerEvent) {
@@ -600,6 +613,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             } catch(e) {}
             if (!okEdit || normVal(target.textContent) !== normVal(v)) target.textContent = v;
             filled = (normVal(target.textContent) === normVal(v));
+          } else if (normVal(target.value) === normVal(v)) {
+            filled = true;
           } else {
             var ok = false;
             try { target.select(); } catch(e) {}
@@ -616,7 +631,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           if (filled && /^[A-HJ-NPR-Z0-9]{17}$/.test(v)) {
             window.__vwmsLastVin = v;
-            if (win !== window) win.__vwmsLastVin = v;
+            window.__vwmsLastVinAt = Date.now();
+            if (win !== window) { win.__vwmsLastVin = v; win.__vwmsLastVinAt = window.__vwmsLastVinAt; }
           }
           // 登记本次尝试（成败都记）：失败后同一次点按的后续事件
           // 不反复 insertText，tap 脚本据此放行手动输入；成功才
@@ -643,30 +659,14 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           // uni-input 组件层事件（detail.value）：填入失败不发，
           // 免得显示没值、模型却被写成 VIN。
+          // uni 组件事件只发一层 input（detail.value）；change/Enter/
+          // 自定义 blur 多处提交会重复，全部去掉。
           var cur = filled ? target.parentElement : null;
-          for (var ud = 0; ud < 4 && cur; ud++) {
+          if (cur) {
             try { cur.dispatchEvent(new win.CustomEvent('input', {bubbles:true, detail:{value:v}})); } catch(e) {}
-            try { cur.dispatchEvent(new win.CustomEvent('change', {bubbles:true, detail:{value:v}})); } catch(e) {}
-            cur = cur.parentElement;
           }
-          target.dispatchEvent(new win.Event('change', {bubbles: true}));
-          // 模拟回车 + 失焦，促使页面按 VIN 自动查询加载结果。
-          ['keydown', 'keypress', 'keyup'].forEach(function(type){
-            var ev;
-            try {
-              ev = new win.KeyboardEvent(type, {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true});
-            } catch(e) {
-              ev = target.ownerDocument.createEvent('Event');
-              ev.initEvent(type, true, true);
-              ev.key = 'Enter';
-            }
-            try { Object.defineProperty(ev, 'keyCode', {value: 13}); } catch(e) {}
-            try { Object.defineProperty(ev, 'which', {value: 13}); } catch(e) {}
-            target.dispatchEvent(ev);
-          });
           try { target.blur(); } catch(e) {}
           try { if (__oldIM === null) target.removeAttribute('inputmode'); else target.setAttribute('inputmode', __oldIM); } catch(e) {}
-          try { target.dispatchEvent(new win.CustomEvent('blur', {bubbles:true, detail:{value:v}})); } catch(e) {}
           target.removeAttribute('data-vwms-target');
           if (!filled) return 'fillfailed';
           // 轮询约 3 秒等填入后新出现的「确认」，出现点一次；
@@ -674,6 +674,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           var waited = 0;
           while (waited <= 3000) {
             if (window.__vwmsFillToken !== myFillToken) return 'superseded';
+            if (location.href !== startHref) return 'filled';
             var btn = newConfirmButton();
             if (btn) {
               if (window.__vwmsFillToken !== myFillToken) return 'superseded';
@@ -1199,20 +1200,17 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var filled = (normVal(inp.value) === normVal(v));
             window.__vwmsLastFillAttemptOk = filled;
             var cur = filled ? inp.parentElement : null;
-            for (var d = 0; d < 4 && cur; d++) {
+            if (cur) {
               try { cur.dispatchEvent(new CustomEvent('input', {bubbles:true, detail:{value:v}})); } catch(err) {}
-              try { cur.dispatchEvent(new CustomEvent('change', {bubbles:true, detail:{value:v}})); } catch(err) {}
-              cur = cur.parentElement;
             }
-            inp.dispatchEvent(new Event('change', {bubbles:true}));
             try { inp.blur(); } catch(err) {}
             try { if (__oldIM2 === null) inp.removeAttribute('inputmode'); else inp.setAttribute('inputmode', __oldIM2); } catch(err) {}
-            try { inp.dispatchEvent(new CustomEvent('blur', {bubbles:true, detail:{value:v}})); } catch(err) {}
             if (filled) {
               window.__vwmsLastAutoFillAt = Date.now();
               window.__vwmsLastAutoFillVin = v;
               window.__vwmsLastAutoFillEl = inp;
               window.__vwmsLastVin = v;
+              window.__vwmsLastVinAt = Date.now();
             }
             return filled;
           }
@@ -1221,6 +1219,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           function openScan(e, el){
             if (e) { e.preventDefault(); e.stopPropagation(); }
+            // 标记被点框，扫码回填对齐到这个框（派车单号等不填进 VIN 框）。
+            try {
+              document.querySelectorAll('[data-vwms-target]').forEach(function(x){ x.removeAttribute('data-vwms-target'); });
+              var real = (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) ? el : realInputFor(el, null);
+              if (real && !isNonVinInput(real) && !isLoginInput(real)) real.setAttribute('data-vwms-target', '1');
+            } catch(err) {}
             try { if (el) el.blur(); } catch(err) {}
             try { if (document.activeElement) document.activeElement.blur(); } catch(err) {}
             if (window.__vwmsVinTapAwaiting) return true;
@@ -1375,10 +1379,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var hintAll = vinHintText(inp);
             var isQueryBox = hintAll.indexOf('查询') >= 0
               || hintAll.indexOf('搜索') >= 0;
-            if (pv === null && !isQueryBox) return false;
-            var fillVin = isQueryBox
-              ? (window.__vwmsLastVin || pv || '')
-              : (pv || window.__vwmsLastVin || '');
+            if (pv === null) return false;
+            var lastFresh = (window.__vwmsLastVin && Date.now() - (window.__vwmsLastVinAt || 0) < 600000)
+              ? window.__vwmsLastVin : '';
+            var fillVin = pv || lastFresh;
             if (!fillVin) return false;
             var now = Date.now();
             // skipNext 消费后同一次点按的后续事件（click 等）一并放行。
@@ -1420,7 +1424,16 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }, true);
           ['click', 'touchend'].forEach(function(type){
             document.addEventListener(type, function(e){
-              if (gestureStart && Date.now() - gestureStart.at > 600) return;
+              if (gestureStart) {
+                if (Date.now() - gestureStart.at > 1000) return;
+                var tch = (e.changedTouches && e.changedTouches[0]) || null;
+                var ex = tch ? tch.clientX : e.clientX;
+                var ey = tch ? tch.clientY : e.clientY;
+                if (typeof ex === 'number' && typeof ey === 'number') {
+                  var dx = ex - gestureStart.x, dy = ey - gestureStart.y;
+                  if (dx * dx + dy * dy > 144) return;
+                }
+              }
               handle(e.target, e);
             }, true);
           });
