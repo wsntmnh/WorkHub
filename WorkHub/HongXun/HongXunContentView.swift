@@ -1206,7 +1206,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (Date.now() < window.__vwmsVinTapHardSuppressUntil
                 && !isActionButton(target)) {
               var htapped = tappedInput(target);
-              if (htapped && !isVinInput(htapped)) return false;
+              if (htapped && isNonVinInput(htapped)) return false;
               var hel = findVinInput(target, cx, cy);
               if (hel || labelBandMatch(target).scanVin) {
                 if (e) { e.preventDefault(); e.stopPropagation(); }
@@ -1219,7 +1219,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 放行手动输入，不自动填、不开扫码、不消费 skipNext。
             if (isActionButton(target)) return false;
             var tapped = tappedInput(target);
-            if (tapped && !isVinInput(tapped)) return false;
+            // 只对明确库位类框早退；VIN 识别不到时继续走占位/同带兜底，
+            // 否则多框表单里点红框直接被吞、扫码打不开。
+            if (tapped && isNonVinInput(tapped)) return false;
             var bands = labelBandMatch(target);
             var el = findVinInput(target, cx, cy);
             // 占位文字兜底：右侧图标/占位 div 与输入框不在同一容器时，
@@ -1266,7 +1268,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (typeof cx === 'number') {
               if (rect && rect.width > 0) {
                 if (cx > rect.right + 64) return false;
-                red = cx >= Math.max(rect.left + rect.width * 0.72, window.innerWidth * 0.72);
+                red = cx >= rect.left + rect.width * 0.72;
               } else {
                 red = cx >= window.innerWidth * 0.72;
               }
