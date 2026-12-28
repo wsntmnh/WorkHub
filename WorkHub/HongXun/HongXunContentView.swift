@@ -464,24 +464,38 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return false;
           }
+          function isLoginField(el){
+            if (!el) return false;
+            if ((el.type || '').toLowerCase() === 'password') return true;
+            var ac = ((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
+            if (['username','current-password','new-password','one-time-code'].indexOf(ac) >= 0) return true;
+            var loginRe = /账号|账户|用户名|手机号|手机号码|密码|验证码|校验码|登录|登陆|USERNAME|PASSWORD|CAPTCHA|ACCOUNT|MOBILE/i;
+            if (loginRe.test(hintText(el))) return true;
+            var pw = document.querySelectorAll('input[type="password"]');
+            for (var pi = 0; pi < pw.length; pi++) {
+              var pr = pw[pi].getBoundingClientRect();
+              if (pr.width > 0 && pr.height > 0) return true;
+            }
+            return false;
+          }
           var target = null;
           // 扫码前明确聚焦并标记的框优先（用户指哪填哪），库位框除外。
           for (var d = 0; d < allDocs.length && !target; d++) {
             var marked = allDocs[d].querySelector('[data-vwms-target]');
-            if (marked && usable(marked) && !isNonVinField(marked)) target = marked;
+            if (marked && usable(marked) && !isNonVinField(marked) && !isLoginField(marked)) target = marked;
             else if (marked) marked.removeAttribute('data-vwms-target');
           }
           // 其次 placeholder/同行标签含 VIN 的输入框（操作页 VIN 框）。
           for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
             var vinList = allDocs[d0].querySelectorAll('input, textarea');
             for (var vi = 0; vi < vinList.length; vi++) {
-              if (usable(vinList[vi]) && isVinField(vinList[vi])) { target = vinList[vi]; break; }
+              if (usable(vinList[vi]) && isVinField(vinList[vi]) && !isLoginField(vinList[vi])) { target = vinList[vi]; break; }
             }
           }
           if (!target) {
             for (var d2 = 0; d2 < allDocs.length && !target; d2++) {
               var a = allDocs[d2].activeElement;
-              if (usable(a) && !isNonVinField(a)) target = a;
+              if (usable(a) && !isNonVinField(a) && !isLoginField(a)) target = a;
             }
           }
           if (!target) {
@@ -491,7 +505,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             for (var d3 = 0; d3 < allDocs.length; d3++) {
               var list = allDocs[d3].querySelectorAll('input, textarea, [contenteditable="true"]');
               for (var i = 0; i < list.length; i++) {
-                if (usable(list[i]) && !isNonVinField(list[i])) generic.push(list[i]);
+                if (usable(list[i]) && !isNonVinField(list[i]) && !isLoginField(list[i])) generic.push(list[i]);
               }
             }
             if (generic.length === 1) target = generic[0];
@@ -704,9 +718,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     // MARK: 点 VIN 框自动扫码
 
     /// 注入网页：VIN 框右侧红框区（框 rect 右半框，无框时屏幕
-    /// 0.50 兜底）点按拦截网页慢扫码、开原生扫码；点进输入框左侧
+    /// 0.50 兜底）点按拦截网页慢扫码、开原生扫码；点进 VIN 框左侧
     /// 自动填车架号（当前页 VIN 优先于上次扫描），不开扫码不弹键盘；
-    /// 点到非 VIN 输入框（目的库区/库道/库位/电检库位等）直接放行。
+    /// 其它框左半框手动输入；库位框与登录框不扫不填、直接放行。
     /// 扫码取消后下一次点框放行手动输入（10 秒内有效、消费一次）。
     /// 状态存 window 级，与扫码回填脚本共享去重登记。
     static func vinTapScript(enabled: Bool) -> String {
@@ -876,6 +890,50 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               cur = cur.parentElement;
             }
             return false;
+          }
+          // 登录框（账号/密码/验证码等）：不扫不填，放行手动输入。
+          // 页面有可见密码框时整页按登录页处理，其余框一并放行。
+          function hasLoginHint(t){
+            return /账号|账户|用户名|手机号|手机号码|密码|验证码|校验码|登录|登陆|USERNAME|PASSWORD|CAPTCHA|ACCOUNT|MOBILE/.test(t || '');
+          }
+          function isLoginInput(el){
+            if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+            var itype = (el.type || 'text').toLowerCase();
+            if (itype === 'password') return true;
+            var ac = ((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
+            if (['username','current-password','new-password','one-time-code'].indexOf(ac) >= 0) return true;
+            if (hasLoginHint(vinHintText(el))) return true;
+            var pw = document.querySelectorAll('input[type="password"]');
+            for (var pi = 0; pi < pw.length; pi++) {
+              var pr = pw[pi].getBoundingClientRect();
+              if (pr.width > 0 && pr.height > 0) return true;
+            }
+            var cur = el.parentElement;
+            for (var depth = 0; depth < 6 && cur; depth++) {
+              if (containerInputCount(cur) !== 1) break;
+              if (hasLoginHint(vinHintText(cur))) return true;
+              var phEl = cur.querySelector ? cur.querySelector(
+                '.uni-input-placeholder, [class*="placeholder"]') : null;
+              var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+              if (phText && hasLoginHint(phText.toUpperCase())) return true;
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var txt = (r && r.height > 0 && r.height <= 160)
+                ? ((cur.innerText || cur.textContent || '') + '').trim() : '';
+              if (txt.length <= 80 && hasLoginHint(txt.toUpperCase())) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          // 左半框自动填只认 VIN 框：框本身认出 VIN，或点到的
+          // 占位/容器文字含 VIN/车架号，或同带扫VIN码标签。
+          function isVinBox(el, inp, bands){
+            if (inp && isVinInput(inp)) return true;
+            if (bands && bands.scanVin) return true;
+            if (!el || isNonVinInput(inp)) return false;
+            var t = (vinHintText(el) + ' '
+              + (((el.textContent || '') + '').replace(/\s+/g, ''))).toUpperCase();
+            return t.length <= 120 && !hasNonVinHint(t)
+              && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0);
           }
           function isInputEl(el){
             return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
@@ -1206,6 +1264,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 // 只拦落在 VIN 框本身/占位/扫VIN码行/红框图标区
                 // 的合成点击；同表单其它元素（确认按钮等）放行。
                 var tappedSyn = tappedInput(target);
+                if (tappedSyn && isLoginInput(tappedSyn)) return false;
                 var sel = (tappedSyn && isVinInput(tappedSyn)) ? tappedSyn : null;
                 if (!sel && typeof cx === 'number') {
                   var fel = findVinInput(target, cx, cy);
@@ -1227,7 +1286,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (Date.now() < window.__vwmsVinTapHardSuppressUntil
                 && !isActionButton(target)) {
               var htapped = tappedInput(target);
-              if (htapped && isNonVinInput(htapped)) return false;
+              if (htapped && (isNonVinInput(htapped) || isLoginInput(htapped))) return false;
               var hel = findVinInput(target, cx, cy);
               if (hel || labelBandMatch(target).scanVin) {
                 if (e) { e.preventDefault(); e.stopPropagation(); }
@@ -1243,6 +1302,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 只对明确库位类框早退；VIN 识别不到时继续走占位/同带兜底，
             // 否则多框表单里点红框直接被吞、扫码打不开。
             if (tapped && isNonVinInput(tapped)) { diag('点框判定：库位框放行'); return false; }
+            if (tapped && isLoginInput(tapped)) { diag('点框判定：登录框放行'); return false; }
             var bands = labelBandMatch(target);
             var el = tapped || findVinInput(target, cx, cy);
             // 占位文字兜底：右侧图标/占位 div 与输入框不在同一容器时，
@@ -1280,6 +1340,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 && (tapped.tagName === 'INPUT' || tapped.tagName === 'TEXTAREA')) {
               inp = tapped;
             }
+            if (inp && isLoginInput(inp)) { diag('点框判定：登录框放行'); return false; }
             // 红框区按 VIN 框 rect 右半框 判定（扫VIN码行同理）；
             // 无框可依时才用屏幕 0.50 兜底。框外右侧远处不拦截。
             var boxEl = el || inp;
@@ -1304,6 +1365,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 上次扫描），不开扫码、不弹键盘。无真实输入框或无 VIN
             // 可填时放行不吞点击（手动输入/网页原流程）。
             if (!inp || isNonVinInput(inp)) { diag('点框判定：左半框无真实输入框'); return false; }
+            // 左半框只 VIN 框自动填；派车单号/波次单号等其它框
+            // 放行手动输入，不误填车架号、不吞点击。
+            if (!isVinBox(el, inp, bands)) { diag('点框判定：左半框非VIN框，手动输入'); return false; }
             // 当前页优先：pageVin 返回 null 表示多车/校验不过，
             // 不填、也不拿上次扫描的车顶替，放行手动/红框扫码；
             // 返回 ''（页上无车）才用上次扫描 VIN。
