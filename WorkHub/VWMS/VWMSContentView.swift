@@ -710,6 +710,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             return true;
           }
           var allDocs = docs(document, []);
+          var isNoPlan = (document.body.innerText||'').indexOf('无计划移位') >= 0;
           var target = null;
           // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
           for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
@@ -719,18 +720,18 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
             }
           }
-          for (var d = 0; d < allDocs.length && !target; d++) {
+          for (var d = 0; d < allDocs.length && !target && !isNoPlan; d++) {
             var marked = allDocs[d].querySelector('[data-vwms-target]');
             if (usable(marked)) target = marked;
           }
           if (!target) {
-            for (var d2 = 0; d2 < allDocs.length && !target; d2++) {
+            for (var d2 = 0; d2 < allDocs.length && !target && !isNoPlan; d2++) {
               var a = allDocs[d2].activeElement;
               if (usable(a)) target = a;
             }
           }
           if (!target) {
-            for (var d3 = 0; d3 < allDocs.length && !target; d3++) {
+            for (var d3 = 0; d3 < allDocs.length && !target && !isNoPlan; d3++) {
               var list = allDocs[d3].querySelectorAll('input, textarea, [contenteditable="true"]');
               for (var i = 0; i < list.length; i++) {
                 if (usable(list[i])) { target = list[i]; break; }
@@ -828,11 +829,11 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
           }
           target.dispatchEvent(new Event('input', {bubbles: true}));
-          target.dispatchEvent(new Event('change', {bubbles: true}));
+          if (!isNoPlan) target.dispatchEvent(new Event('change', {bubbles: true}));
           // 模拟回车 + 失焦，促使页面按 VIN 自动查询加载结果。
           // 只发按键事件，不点任何提交/确认按钮。
           var win = target.ownerDocument.defaultView || window;
-          ['keydown', 'keypress', 'keyup'].forEach(function(type){
+          (isNoPlan ? [] : ['keydown', 'keypress', 'keyup']).forEach(function(type){
             var ev;
             try {
               ev = new win.KeyboardEvent(type, {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true});
