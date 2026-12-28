@@ -860,17 +860,20 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           while (waited <= 10000) {
             if (window.__vwmsFillToken !== fillToken) return 'superseded';
             var acted = false;
-            if (!clicked['选择']) {
+            // 无计划移位：只点「确认」一次，禁用「选择/开始驳运」自动点击。
+            if (!isNoPlan && !clicked['选择']) {
               var sel = newNamedButton(['选择'], preExistingConfirms, preConfirmSigs, true);
               if (sel) { tapEl(sel); clicked['选择'] = true; acted = true; }
             }
-            if (!acted && clicked['选择'] && !clicked['开始驳运']) {
+            if (!isNoPlan && !acted && clicked['选择'] && !clicked['开始驳运']) {
               var start = newNamedButton(['开始驳运'], preExistingConfirms, preConfirmSigs, true);
               if (start) { tapEl(start); clicked['开始驳运'] = true; acted = true; }
             }
             if (!acted && !clicked['确认'] && !clicked['选择']) {
               var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, false);
-              if (btn) { tapEl(btn); clicked['确认'] = true; acted = true; }
+              if (btn) { tapEl(btn); clicked['确认'] = true; acted = true;
+                // 无计划移位点完确认立即停，不再轮询等后续按钮。
+                if (isNoPlan) return 'confirmed'; }
             }
             if (clicked['开始驳运']) return 'confirmed';
             if (acted) { lastActionAt = waited; }
