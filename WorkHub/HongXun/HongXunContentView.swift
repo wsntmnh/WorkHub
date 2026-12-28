@@ -955,7 +955,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               if (r && r.height > 0 && r.height <= 160) {
                 var inputs = cur.querySelectorAll('input, textarea');
                 for (var i = 0; i < inputs.length; i++) {
-                  if (!isVinInput(inputs[i])) continue;
+                  if (isNonVinInput(inputs[i])) continue;
                   var ir = inputs[i].getBoundingClientRect();
                   if (inBand(ir) && inRange(ir)) return inputs[i];
                 }
@@ -980,7 +980,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             var allInputs = document.querySelectorAll('input, textarea');
             for (var j = 0; j < allInputs.length; j++) {
-              if (!isVinInput(allInputs[j])) continue;
+              if (isNonVinInput(allInputs[j])) continue;
               var ir2 = allInputs[j].getBoundingClientRect();
               var sameBand = (typeof y === 'number')
                 && y >= ir2.top - 10 && y <= ir2.bottom + 10;
@@ -1004,7 +1004,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 var inp = inputs[i];
                 if (inp.disabled) continue;
                 // 库位类框永不作回填目标，容器里只有库位框时返回空。
-                if (!isVinInput(inp)) continue;
+                if (isNonVinInput(inp)) continue;
                 var r = inp.getBoundingClientRect();
                 if (r.height <= 0) continue;
                 var diff = (typeof y === 'number')
@@ -1240,7 +1240,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 否则多框表单里点红框直接被吞、扫码打不开。
             if (tapped && isNonVinInput(tapped)) { diag('点框判定：库位框放行'); return false; }
             var bands = labelBandMatch(target);
-            var el = findVinInput(target, cx, cy);
+            var el = tapped || findVinInput(target, cx, cy);
             // 占位文字兜底：右侧图标/占位 div 与输入框不在同一容器时，
             // 按同水平带 ±10 内有 VIN 查询框文字认定 VIN 行。
             if (!el && !bands.scanVin
