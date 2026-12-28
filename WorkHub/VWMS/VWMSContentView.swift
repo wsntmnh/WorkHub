@@ -820,6 +820,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var autoNames = ['确认', '选择', '开始驳运'];
           var preExistingConfirms = namedButtons(autoNames);
           var preConfirmSigs = preExistingConfirms.map(confirmSig);
+          var __oldIM = target.getAttribute('inputmode'); target.setAttribute('inputmode','none');
           target.focus();
           if (target.isContentEditable) {
             target.textContent = v;
@@ -847,6 +848,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             target.dispatchEvent(ev);
           });
           target.blur();
+          if (__oldIM === null) target.removeAttribute('inputmode'); else target.setAttribute('inputmode', __oldIM);
           target.removeAttribute('data-vwms-target');
           // 轮询约 3 秒等填入后新出现的「确认」（查询结果/弹窗），
           // 出现点一次；连扫新一轮开始后本轮轮询立即作废。
