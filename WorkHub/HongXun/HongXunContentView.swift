@@ -849,7 +849,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 容器输入框数/高度不合旧条件时仍认 VIN 框。
             var anc = el.parentElement;
             for (var ad = 0; ad < 6 && anc; ad++) {
-              var atxt = ((anc.textContent || '') + '').replace(/\s+/g, '');
+              var atxt = ((anc.textContent || '') + '').replace(/\\s+/g, '');
               if (atxt.indexOf('请输入VIN') >= 0 && atxt.length <= 40
                   && !hasNonVinHint(atxt)) return true;
               anc = anc.parentElement;
