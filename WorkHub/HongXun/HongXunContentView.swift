@@ -931,7 +931,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (bands && bands.scanVin) return true;
             if (!el || isNonVinInput(inp)) return false;
             var t = (vinHintText(el) + ' '
-              + (((el.textContent || '') + '').replace(/\s+/g, ''))).toUpperCase();
+              + (((el.textContent || '') + '').replace(/\\s+/g, ''))).toUpperCase();
             return t.length <= 120 && !hasNonVinHint(t)
               && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0);
           }
