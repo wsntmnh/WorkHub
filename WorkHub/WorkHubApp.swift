@@ -40,7 +40,7 @@ final class HubModel: ObservableObject {
     @Published var visited: Set<Int> = []
     /// 右滑回主页跟手位移（0 = 未滑动）
     @Published var dragOffset: CGFloat = 0
-    /// 右侧快捷条切换 Cube 转场进行中：期间隐藏快捷条、屏蔽左边缘
+    /// 右侧快捷条切换多任务卡片转场进行中：期间隐藏快捷条、屏蔽左边缘
     /// 右滑与各软件层点按，动画结束复位，防中途手势叠加错位。
     @Published var isSwitching = false
     /// 状态栏/Home 指示条安全区（扫码页 ignoresSafeArea 会让容器
@@ -106,26 +106,25 @@ struct WorkHubRootView: View {
     /// 重合成网页层是卡顿主因）；玻璃效果卡片/快捷条不变。
     @State private var enteringScale: CGFloat = 1
     @State private var enteringOpacity: Double = 1
-    /// 右侧快捷条切换软件转场（第二种：仿 OpenSwiftXO/
-    /// ViewIsComming 的 Cube 立方体转场，不再用 Foldy 折叠）。
-    /// 不直接接入该库：它是 Metal shader 转场、靠视图插入/移除
-    /// 触发，接入会对含 WKWebView 的常驻层逐帧跑 shader，且
-    /// 插入/移除会破坏模块常驻与登录态。故纯 SwiftUI 仿实现
-    /// 同一视觉：旧/新软件是立方体相邻两面，共享一条竖直棱
-    /// 同步旋转 90°——旧面 0→-90° 转走、新面 90°→0 转正
-    /// （方向相反时符号互换），位移按 sin/cos 精确拼住共享棱，
-    /// 中途两面在屏幕中央拼棱、总宽超出屏幕不露缝。cubePhase
-    /// 0→1 经 Animatable 修饰器逐帧驱动 rotation3D/offset/
-    /// 遮罩 opacity 合成变换（transform-only，无亮度/饱和度
-    /// 滤镜、无阴影），每层先 compositingGroup 预合成一张再
-    /// 变换，网页层不逐帧重绘；easeInOut 0.60 秒、透视 0.25。模块只做变换不重建，常驻与登录态不变；
-    /// 主页打开由小变大 0.65 秒、玻璃卡片/快捷条、快捷条拖动
-    /// 防误触/顺滑均不走此动画、不受影响。
-    @State private var cubeFrom: Int? = nil
-    @State private var cubeTo: Int? = nil
-    @State private var cubeDirection: CGFloat = 1
-    @State private var cubePhase: CGFloat = 0
-    @State private var cubeGeneration = 0
+    /// 右侧快捷条切换软件转场：iOS 多任务卡片样式（删掉
+    /// 立方体/Foldy）。旧/新软件作两张圆角卡片叠放滑动
+    /// 缩放：旧卡缩小（→0.84）、向反方向滑开并变暗退到
+    /// 后层，新卡从目标方向屏外以 0.88 缩放滑入、放大到
+    /// 全屏转正，圆角随缩放收放（卡片时约 38~44pt、贴合
+    /// 全屏时 0），深色渐变衬底中途露出、起止淡没，方向
+    /// 按目标在主页顺序中的位置（目标在后新卡从右侧来，
+    /// 目标在前反之），弹簧约 0.55 秒收尾。cardPhase 0→1
+    /// 经 Animatable 修饰器逐帧驱动 scale/offset/圆角/变暗
+    /// （只动合成变换与单层遮罩/描边 opacity，无滤镜/阴影/
+    /// 3D 形变），每层先 compositingGroup 预合成一张再变换，
+    /// 网页层不逐帧重绘，目标 60fps。模块只做变换不重建，
+    /// 常驻与登录态不变；主页打开由小变大 0.65 秒、玻璃
+    /// 卡片/快捷条、快捷条拖动防误触/顺滑均不走此动画。
+    @State private var cardFrom: Int? = nil
+    @State private var cardTo: Int? = nil
+    @State private var cardDirection: CGFloat = 1
+    @State private var cardPhase: CGFloat = 0
+    @State private var cardGeneration = 0
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -160,28 +159,36 @@ struct WorkHubRootView: View {
                 .allowsHitTesting(model.activeApp == nil)
                 .accessibilityHidden(model.activeApp != nil)
 
+            // 多任务卡片转场衬底：深色静态渐变，只在转场中
+            // 存在、opacity 随 phase 中途露出起止淡没，卡片
+            // 缩小滑开时从上下/侧边缝隙露出衬出叠放层次
+            if model.isSwitching {
+                CardBackdrop(phase: cardPhase)
+                    .allowsHitTesting(false)
+            }
+
             ZStack {
                 if model.visited.contains(0) {
                     VWMSContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        // Cube 面修饰器（Animatable）：整层先
-                        // compositingGroup 预合成一张，动画逐帧
-                        // 只按 phase 算 rotation/offset/遮罩
-                        // opacity 三个合成变换，网页层不重绘
-                        .modifier(cubeFace(for: 0))
-                        .zIndex(cubeZIndex(for: 0))
+                        // 多任务卡片修饰器（Animatable）：整层
+                        // 先 compositingGroup 预合成一张，动画
+                        // 逐帧只按 phase 算 scale/offset/圆角/
+                        // 变暗，网页层不逐帧重绘
+                        .modifier(cardFace(for: 0))
+                        .zIndex(cardZIndex(for: 0))
                         .allowsHitTesting(model.activeApp == 0 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 0)
                 }
                 if model.visited.contains(1) {
                     ScannerRootView(topInset: model.topInset)
-                        // Cube 面修饰器（Animatable）：整层先
-                        // compositingGroup 预合成一张，动画逐帧
-                        // 只按 phase 算 rotation/offset/遮罩
-                        // opacity 三个合成变换，网页层不重绘
-                        .modifier(cubeFace(for: 1))
-                        .zIndex(cubeZIndex(for: 1))
+                        // 多任务卡片修饰器（Animatable）：整层
+                        // 先 compositingGroup 预合成一张，动画
+                        // 逐帧只按 phase 算 scale/offset/圆角/
+                        // 变暗，网页层不逐帧重绘
+                        .modifier(cardFace(for: 1))
+                        .zIndex(cardZIndex(for: 1))
                         .allowsHitTesting(model.activeApp == 1 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 1)
                 }
@@ -189,12 +196,12 @@ struct WorkHubRootView: View {
                     YuDiaoBiaoContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        // Cube 面修饰器（Animatable）：整层先
-                        // compositingGroup 预合成一张，动画逐帧
-                        // 只按 phase 算 rotation/offset/遮罩
-                        // opacity 三个合成变换，网页层不重绘
-                        .modifier(cubeFace(for: 2))
-                        .zIndex(cubeZIndex(for: 2))
+                        // 多任务卡片修饰器（Animatable）：整层
+                        // 先 compositingGroup 预合成一张，动画
+                        // 逐帧只按 phase 算 scale/offset/圆角/
+                        // 变暗，网页层不逐帧重绘
+                        .modifier(cardFace(for: 2))
+                        .zIndex(cardZIndex(for: 2))
                         .allowsHitTesting(model.activeApp == 2 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 2)
                 }
@@ -202,12 +209,12 @@ struct WorkHubRootView: View {
                     HongXunContentView()
                         .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
-                        // Cube 面修饰器（Animatable）：整层先
-                        // compositingGroup 预合成一张，动画逐帧
-                        // 只按 phase 算 rotation/offset/遮罩
-                        // opacity 三个合成变换，网页层不重绘
-                        .modifier(cubeFace(for: 3))
-                        .zIndex(cubeZIndex(for: 3))
+                        // 多任务卡片修饰器（Animatable）：整层
+                        // 先 compositingGroup 预合成一张，动画
+                        // 逐帧只按 phase 算 scale/offset/圆角/
+                        // 变暗，网页层不逐帧重绘
+                        .modifier(cardFace(for: 3))
+                        .zIndex(cardZIndex(for: 3))
                         .allowsHitTesting(model.activeApp == 3 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 3)
                 }
@@ -230,7 +237,7 @@ struct WorkHubRootView: View {
 
             if let active = model.activeApp, model.dragOffset == 0, !isOpening, !model.isSwitching {
                 SideSwitcherView(active: active, apps: apps, model: model,
-                                 onSwitch: { switchWithCube(to: $0) })
+                                 onSwitch: { switchWithCards(to: $0) })
                     .zIndex(9)
             }
 
@@ -307,77 +314,75 @@ struct WorkHubRootView: View {
         }
     }
 
-    /// Cube 面修饰器工厂：参与转场的两面传当前 cubePhase
-    /// （Animatable 逐帧插值），非参与层 phase 恒 0、只按
-    /// activeApp 显隐，不参与动画、不逐帧重算。
-    private func cubeFace(for id: Int) -> CubeFaceModifier {
-        let role: CubeFaceModifier.Role =
-            id == cubeFrom ? .from : (id == cubeTo ? .to : .idle)
-        return CubeFaceModifier(
+    /// 多任务卡片修饰器工厂：参与转场的两张卡传当前
+    /// cardPhase（Animatable 逐帧插值），非参与层 phase
+    /// 恒 0、只按 activeApp 显隐，不参与动画不逐帧重算。
+    private func cardFace(for id: Int) -> CardFaceModifier {
+        let role: CardFaceModifier.Role =
+            id == cardFrom ? .from : (id == cardTo ? .to : .idle)
+        return CardFaceModifier(
             role: role,
-            direction: cubeDirection,
-            phase: role == .idle ? 0 : cubePhase,
+            direction: cardDirection,
+            phase: role == .idle ? 0 : cardPhase,
             idleOpacity: model.activeApp == id ? 1 : 0)
     }
 
-    /// 两面拼棱互不遮挡，zIndex 只保参与层在常驻层之上。
-    private func cubeZIndex(for id: Int) -> Double {
-        if id == cubeFrom || id == cubeTo { return 1 }
+    /// 叠放层次：新卡在旧卡之上滑入放大，旧卡退后层变暗。
+    private func cardZIndex(for id: Int) -> Double {
+        if id == cardTo { return 2 }
+        if id == cardFrom { return 1 }
         return 0
     }
 
-    /// 右侧快捷按钮切换软件：Cube 立方体转场（仿
-    /// ViewIsComming 的 cube）——旧/新软件作立方体相邻两面
-    /// 共享竖直棱同步旋转 90°，方向按目标在主页顺序中的
-    /// 位置（目标在后新面从右侧转入，目标在前反之），
-    /// easeInOut 0.60 秒。只动画合成变换，模块常驻、登录态不变；主页
-    /// 放大进入/右滑回主页/快捷条拖动防误触均不走此动画、
-    /// 不受影响。转场中重复切换、左边缘右滑、各层点按均
-    /// 屏蔽（isSwitching），结束复位，防重复切换叠加错位。
-    private func switchWithCube(to target: Int) {
+    /// 右侧快捷按钮切换软件：iOS 多任务卡片转场——旧卡
+    /// 缩小滑开变暗、新卡从目标方向屏外滑入放大到全屏，
+    /// 圆角随缩放收放，方向按目标在主页顺序中的位置，
+    /// 弹簧约 0.55 秒。只动合成变换，模块常驻、登录态
+    /// 不变；主页放大进入/右滑回主页/快捷条拖动防误触
+    /// 均不走此动画、不受影响。转场中重复切换、左边缘
+    /// 右滑、各层点按均屏蔽（isSwitching），结束复位。
+    private func switchWithCards(to target: Int) {
         guard let current = model.activeApp, current != target,
               !model.isSwitching, !isOpening, model.dragOffset == 0 else { return }
         let order = orderedApps.map(\.id)
         let fromIndex = order.firstIndex(of: current) ?? current
         let toIndex = order.firstIndex(of: target) ?? target
-        cubeGeneration += 1
-        let generation = cubeGeneration
+        cardGeneration += 1
+        let generation = cardGeneration
         model.isSwitching = true
         model.dismissKeyboard()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // 先无动画把新面置于侧对起始位（零宽棱贴屏边）、旧面
-        // 正对原位，再切 activeApp（新模块首次进入也在此常驻
-        // 挂载），下一帧才启动旋转，保证起始帧真实渲染不被合并
+        // 先无动画把新卡置于屏外起始位（缩放 0.88、圆角
+        // 卡片态，完全在屏外不露边）、旧卡正对原位，再切
+        // activeApp（新模块首次进入也在此常驻挂载），等
+        // 两帧让预合成/新模块首帧先提交再动，避免首帧
+        // 挂载+栅格与动画抢同一帧、起步掉帧。
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) {
             enteringScale = 1
             enteringOpacity = 1
-            cubeFrom = current
-            cubeTo = target
-            cubeDirection = toIndex > fromIndex ? 1 : -1
-            cubePhase = 0
+            cardFrom = current
+            cardTo = target
+            cardDirection = toIndex > fromIndex ? 1 : -1
+            cardPhase = 0
         }
         model.open(target)
-        // 等两帧再启动：新模块首次挂载（WKWebView 建层/首帧
-        // 栅格）与起始位先真实提交一帧再动，避免首帧挂载+
-        // 栅格与动画抢同一帧、起步掉帧。
-        CubeFrameWaiter.wait(frames: 2) {
-            guard cubeGeneration == generation else { return }
-            // easeInOut 0.60 秒：旧曲线 (0.32,0.72,0,1) 峰值
-            // 角速度达均值 4.2 倍、25% 时间已转完 78%，是
-            // 爆发式跳变加长尾 creep，看不清也显卡；easeInOut
-            // 峰值仅 1.72 倍，60fps 下约 36 帧、峰值约
-            // 4.3°/帧，中点恰 45° 两面拼棱最明显，起止柔和。
-            withAnimation(.easeInOut(duration: 0.60)) {
-                cubePhase = 1
+        CardFrameWaiter.wait(frames: 2) {
+            guard cardGeneration == generation else { return }
+            // 弹簧收尾像 iOS 多任务滑动：response 0.52、
+            // damping 0.88 近乎无过冲（约 0.3%），phase
+            // 轻微越界由修饰器钳制圆角/变暗、缩放位移
+            // 线性外推不跳变；约 0.55 秒基本落定。
+            withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+                cardPhase = 1
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) {
-                guard cubeGeneration == generation else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.68) {
+                guard cardGeneration == generation else { return }
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) {
-                    cubeFrom = nil
-                    cubeTo = nil
-                    cubePhase = 0
+                    cardFrom = nil
+                    cardTo = nil
+                    cardPhase = 0
                     model.isSwitching = false
                 }
             }
@@ -633,7 +638,7 @@ struct SideSwitcherView: View {
     let active: Int
     let apps: [HubApp]
     let model: HubModel
-    /// 切换软件走根视图 Cube 立方体转场，不再直接 model.open 瞬切
+    /// 切换软件走根视图多任务卡片转场，不再直接 model.open 瞬切
     let onSwitch: (Int) -> Void
     @State private var switcherExpanded = false
     @State private var switcherWork: DispatchWorkItem?
@@ -892,27 +897,26 @@ struct SideSwitcherView: View {
     }
 }
 
-/// Cube 立方体一面（Animatable 修饰器）：phase 0→1 由
-/// SwiftUI 逐帧插值，每帧按立方体几何现算转角/位移/遮罩，
-/// 而不是把起止 offset 交给系统线性插值——旧版 offset 线性
-/// 插值与转角的 cos 投影对不上，中途两面实际重叠约 0.41
-/// 个半屏宽、棱线错位跳变（sin/cos 公式只在起止帧成立）。
-/// 现算后：旧面中心 -dir·W/2·sinθ、新面中心 +dir·W/2·cosθ
-/// （θ=phase·90°），共享棱全程同为 dir·W/2·(cosθ-sinθ)，
-/// 严丝合缝不重叠不露缝；中途总投影宽 > 屏宽，两侧出画。
-/// 转角上限恰 90°、easeInOut 无过冲，起止一面正对一面侧对
-/// 成零宽棱，不露背面不镜像。符号按 SwiftUI Y 轴（正角右缘
-/// 远离观众）取，共享棱朝向观众凸出成立方体棱而非凹折谷；
-/// direction=+1（目标在主页顺序靠后）新面从右侧转入，-1 反之。
-/// 性能：content 先 compositingGroup 预合成一张（常驻结构
-/// 不变，不因转场增删修饰器而重建 WKWebView/丢登录态），
-/// 面光遮罩在预合成之外单层静态渐变（固定色标只栅格一次，
-/// 动画只改其 opacity，旧面渐暗新面渐亮衬受光差，最大
-/// 0.30），每帧只动 rotation3D/offset/opacity 三个合成
-/// 变换，content 本身不重算、网页层不逐帧重绘，无滤镜/
-/// 阴影/缩放形变，目标 60fps。透视 0.25（旧 0.15 太扁、
-/// 立方体深度不明显；再大则边缘拉伸采样面积涨）。
-private struct CubeFaceModifier: ViewModifier, Animatable {
+/// 多任务卡片一张（Animatable 修饰器）：phase 0→1 由
+/// SwiftUI 逐帧插值，每帧现算缩放/位移/圆角/变暗。
+/// 旧卡：缩放 1→0.84、向反方向滑开 0.58 屏宽、变暗到
+/// 0.30 退后层；新卡：缩放 0.88→1、从目标方向 0.96
+/// 屏宽外（起始完全在屏外不露边）滑入到 0、变暗
+/// 0.12→0 转亮贴合全屏。中途两卡叠放（新卡在上）、
+/// 上下露出深色衬底，就是 iOS 多任务卡片滑动的样子；
+/// direction=+1（目标在主页顺序靠后）新卡从右侧来。
+/// 圆角随缩放收放：320×(1-缩放) 钳 0~44，卡片态约
+/// 38~44pt、贴合全屏时 0，起止帧与全屏严丝合缝不跳。
+/// 性能：content 先垫白底（卡片实体，网页模块顶部留白
+/// 区不透衬底）再 compositingGroup 预合成一张（常驻
+/// 结构不变，不因转场增删修饰器而重建 WKWebView/丢
+/// 登录态），变暗/描边是预合成之外的单层、只动
+/// opacity，圆角 clip 常驻（闲置半径 0），每帧只动
+/// scale/offset/opacity/clip 半径，无滤镜/阴影/3D，
+/// content 本身不重算、网页层不逐帧重绘，目标 60fps。
+/// 弹簧 phase 轻微越界时缩放/位移线性外推、圆角/变暗
+/// 钳制，不跳变不露背面。
+private struct CardFaceModifier: ViewModifier, Animatable {
     enum Role { case idle, from, to }
 
     var role: Role
@@ -926,62 +930,85 @@ private struct CubeFaceModifier: ViewModifier, Animatable {
     }
 
     func body(content: Content) -> some View {
-        let p = min(max(phase, 0), 1)
-        let theta = p * .pi / 2
-        let half = UIScreen.main.bounds.width / 2
-        var angle: Double = 0
+        let pc = min(max(phase, 0), 1)
+        let width = UIScreen.main.bounds.width
+        var scale: CGFloat = 1
         var offsetX: CGFloat = 0
-        var shadeAmount: Double = 0
+        var dim: Double = 0
+        var cardAmount: Double = 0
         var opacity = idleOpacity
         switch role {
         case .idle:
             break
         case .from:
-            angle = Double(-direction * 90 * p)
-            offsetX = -direction * half * sin(theta)
-            shadeAmount = Double(p)
+            scale = 1 - 0.16 * phase
+            offsetX = -direction * width * 0.58 * phase
+            dim = 0.30 * Double(pc)
+            cardAmount = Double(pc)
             opacity = 1
         case .to:
-            angle = Double(direction * 90 * (1 - p))
-            offsetX = direction * half * cos(theta)
-            shadeAmount = Double(1 - p)
+            scale = 0.88 + 0.12 * phase
+            offsetX = direction * width * 0.96 * (1 - phase)
+            dim = 0.12 * Double(1 - pc)
+            cardAmount = Double(1 - pc)
             opacity = 1
         }
-        // 渐暗朝外侧：旧面外侧与转走方向同侧、新面外侧与
-        // 转入方向同侧，共享棱一侧透明
-        let isFrom = role == .from
-        let darkEnd: UnitPoint =
-            (direction > 0) == isFrom ? .leading : .trailing
-        let darkStart: UnitPoint =
-            darkEnd == .leading ? .trailing : .leading
+        let radius = min(max(320 * (1 - scale), 0), 44)
+        let shape = RoundedRectangle(cornerRadius: radius,
+                                     style: .continuous)
         return content
+            .background(Color.white)
             .compositingGroup()
             .overlay {
-                if role != .idle {
-                    LinearGradient(
-                        colors: [.clear, Color.black.opacity(0.30)],
-                        startPoint: darkStart, endPoint: darkEnd)
-                        .opacity(shadeAmount)
-                        .allowsHitTesting(false)
-                }
+                Color.black.opacity(dim)
+                    .allowsHitTesting(false)
             }
-            .rotation3DEffect(.degrees(angle),
-                              axis: (x: 0, y: 1, z: 0),
-                              anchor: .center,
-                              perspective: 0.25)
+            .clipShape(shape)
+            .overlay {
+                shape.stroke(Color.white.opacity(0.35 * cardAmount),
+                             lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(scale, anchor: .center)
             .opacity(opacity)
             .offset(x: offsetX)
     }
 }
 
-/// 等 N 个显示帧再回调（CADisplayLink 一次性）：Cube 转场
+/// 多任务卡片转场衬底（Animatable）：深色静态渐变只
+/// 栅格一次，opacity 随 phase 中途露出、起止淡没
+/// （min(1, sin(π·phase)×2.2)，约 15%~85% 全显），
+/// 卡片缩小滑开时从缝隙露出，衬出叠放层次；不用实时
+/// 毛玻璃模糊，零逐帧滤镜成本。
+private struct CardBackdrop: View, Animatable {
+    var phase: CGFloat
+
+    var animatableData: CGFloat {
+        get { phase }
+        set { phase = newValue }
+    }
+
+    var body: some View {
+        let pc = min(max(phase, 0), 1)
+        let opacity = min(1, sin(pc * .pi) * 2.2)
+        LinearGradient(
+            colors: [Color(red: 0.07, green: 0.08, blue: 0.13),
+                     Color(red: 0.15, green: 0.14, blue: 0.23)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+            .opacity(Double(opacity))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+    }
+}
+
+/// 等 N 个显示帧再回调（CADisplayLink 一次性）：多任务卡片转场
 /// 启动前让起始帧/新模块首帧先提交栅格，避免首帧掉帧。
 /// 回调在主线程；等待期间状态由 generation 守卫作废。
-final class CubeFrameWaiter: NSObject {
+final class CardFrameWaiter: NSObject {
     private var link: CADisplayLink?
     private var remaining: Int
     private let completion: () -> Void
-    private static var active: [CubeFrameWaiter] = []
+    private static var active: [CardFrameWaiter] = []
 
     private init(frames: Int, completion: @escaping () -> Void) {
         remaining = max(frames, 1)
@@ -989,7 +1016,7 @@ final class CubeFrameWaiter: NSObject {
     }
 
     static func wait(frames: Int, completion: @escaping () -> Void) {
-        let waiter = CubeFrameWaiter(frames: frames, completion: completion)
+        let waiter = CardFrameWaiter(frames: frames, completion: completion)
         active.append(waiter)
         let link = CADisplayLink(target: waiter, selector: #selector(tick))
         link.add(to: .main, forMode: .common)
