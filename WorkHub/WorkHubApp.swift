@@ -90,6 +90,11 @@ struct WorkHubRootView: View {
     @AppStorage("workhub.home.locked") private var homeLocked = false
     /// 启动画面：蓝紫渐变，短暂显示后淡出进主页
     @State private var showSplash = true
+    /// 主页设置入口：上汽/鸿讯检测提示开关（默认关闭，独立持久化，
+    /// 与各模块底部检测条读同一 UserDefaults 键）。
+    @State private var showingHomeSettings = false
+    @AppStorage("vwms.diag.enabled") private var vwmsDiagEnabled = false
+    @AppStorage("hongxun.diag.enabled") private var hongxunDiagEnabled = false
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -308,6 +313,18 @@ struct WorkHubRootView: View {
             .padding(.bottom, 32)
 
             HStack {
+                Button {
+                    showingHomeSettings = true
+                } label: {
+                    Label("设置", systemImage: "gearshape.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.95, green: 0.96, blue: 0.97),
+                                    in: Capsule())
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Button {
                     homeLocked.toggle()
@@ -393,6 +410,30 @@ struct WorkHubRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.white)
         .preferredColorScheme(.light)
+        .sheet(isPresented: $showingHomeSettings) {
+            homeSettingsSheet
+        }
+    }
+
+    private var homeSettingsSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("上汽检测提示", isOn: $vwmsDiagEnabled)
+                    Toggle("鸿讯检测提示", isOn: $hongxunDiagEnabled)
+                } footer: {
+                    Text("默认关闭。打开后对应软件底部显示检测小条（点框判定/扫码请求），排查问题时用；两个开关独立保存。")
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingHomeSettings = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
