@@ -15,6 +15,9 @@ import AVFoundation
 
 struct ScannerContentView: View {
     var topInset: CGFloat = 54
+    /// 是否为当前模块（根视图传入）：非激活时不挂扫描线
+    /// TimelineView，避免常驻后台 30fps 重算。
+    var isActive: Bool = true
     /// 启动画面是否还在显示：期间不做任何识别
     @StateObject private var settings = SettingsManager.shared
     @ObservedObject private var historyManager = HistoryManager.shared
@@ -128,7 +131,9 @@ struct ScannerContentView: View {
                     // 框外做磨砂玻璃：只有取景框内保持通透
                     ScanGlassScrim(region: rect, transparency: settings.scanGlassTransparency)
                     ScanFrameOverlay(region: rect, highlight: scanFlash)
-                    ScanLineOverlay(region: rect, screenWidth: geo.size.width)
+                    if isActive {
+                        ScanLineOverlay(region: rect, screenWidth: geo.size.width)
+                    }
                     // 框下提示：新手一眼知道对准什么
                     VStack(spacing: 3) {
                         Text("将车架号放入框内")
