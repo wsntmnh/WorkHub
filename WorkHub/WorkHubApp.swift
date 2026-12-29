@@ -98,25 +98,28 @@ struct WorkHubRootView: View {
     @State private var showingHomeSettings = false
     @AppStorage("vwms.diag.enabled") private var vwmsDiagEnabled = false
     @AppStorage("hongxun.diag.enabled") private var hongxunDiagEnabled = false
-    /// 打开软件展开动画进行中：期间主页保持露出作淡入背景、快捷条
-    /// 暂不出现、重复点按忽略；动画结束复位。
+    /// 打开软件展开动画进行中：期间快捷条暂不出现、重复点按
+    /// 忽略；动画结束精确复位。主页在展开期间不露出，避免主页
+    /// 卡片阴影透过/衬在放大中的软件层边缘形成阴影残留。
     @State private var isOpening = false
-    /// 软件层由小变大展开只用 scale/opacity 合成变换（中心放大+
-    /// 淡入），不对含 WKWebView 的整层做 rotation3D/翻转（每帧
-    /// 重合成网页层是卡顿主因）；玻璃效果卡片/快捷条不变。
+    /// 软件层由小变大展开只用 scale 合成变换（中心放大、不透明，
+    /// 不淡入），不对含 WKWebView 的整层做 3D 变换（每帧重合成
+    /// 网页层是卡顿主因）；玻璃效果卡片/快捷条不变。
     @State private var enteringScale: CGFloat = 1
-    @State private var enteringOpacity: Double = 1
-    /// 右侧快捷条切换软件转场：iOS 多任务卡片样式（删掉
-    /// 立方体/Foldy）。旧/新软件作两张圆角卡片叠放滑动
-    /// 缩放：旧卡缩小（→0.84）、向反方向滑开并变暗退到
-    /// 后层，新卡从目标方向屏外以 0.88 缩放滑入、放大到
-    /// 全屏转正，圆角随缩放收放（卡片时约 38~44pt、贴合
-    /// 全屏时 0），深色渐变衬底中途露出、起止淡没，方向
-    /// 按目标在主页顺序中的位置（目标在后新卡从右侧来，
-    /// 目标在前反之），弹簧约 0.55 秒收尾。cardPhase 0→1
-    /// 经 Animatable 修饰器逐帧驱动 scale/offset/圆角/变暗
-    /// （只动合成变换与单层遮罩/描边 opacity，无滤镜/阴影/
-    /// 3D 形变），每层先 compositingGroup 预合成一张再变换，
+    /// 打开代次：延迟复位只认发起时的代次，期间右滑回主页再
+    /// 打开别的软件时旧复位作废，不误改新一轮放大动画。
+    @State private var openingGeneration = 0
+    /// 右侧快捷条切换软件转场：iOS 多任务卡片样式。旧/新
+    /// 软件作两张圆角卡片叠放滑动缩放：旧卡缩小（→0.84）、
+    /// 向反方向滑开退到后层，新卡从目标方向屏外以 0.88
+    /// 缩放滑入、放大到全屏转正，圆角随缩放收放（卡片时
+    /// 约 38~44pt、贴合全屏时 0），方向按目标在主页顺序
+    /// 中的位置（目标在后新卡从右侧来，目标在前反之），
+    /// 弹簧约 0.55 秒收尾。无深色衬底、无变暗遮罩、无描边、
+    /// 无阴影，卡片外是白色底，不留黑边。cardPhase 0→1 经
+    /// Animatable 修饰器逐帧驱动 scale/offset/圆角（只动
+    /// 合成变换，无滤镜/阴影/3D 形变），每层先
+    /// compositingGroup 预合成一张再变换，
     /// 网页层不逐帧重绘，目标 60fps。模块只做变换不重建，
     /// 常驻与登录态不变；主页打开由小变大 0.65 秒、玻璃
     /// 卡片/快捷条、快捷条拖动防误触/顺滑均不走此动画。
@@ -153,19 +156,12 @@ struct WorkHubRootView: View {
             homeView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
-                // 软件全屏盖住时主页不参与合成；右滑露出、打开展开
-                // 动画淡入期间恢复作背景
-                .opacity(model.activeApp == nil || model.dragOffset > 0 || isOpening ? 1 : 0)
+                // 软件全屏盖住时主页不参与合成；只在右滑露出时
+                // 恢复作背景。打开放大期间主页保持隐藏（白底），
+                // 主页卡片阴影不透出、不衬边。
+                .opacity(model.activeApp == nil || model.dragOffset > 0 ? 1 : 0)
                 .allowsHitTesting(model.activeApp == nil)
                 .accessibilityHidden(model.activeApp != nil)
-
-            // 多任务卡片转场衬底：深色静态渐变，只在转场中
-            // 存在、opacity 随 phase 中途露出起止淡没，卡片
-            // 缩小滑开时从上下/侧边缝隙露出衬出叠放层次
-            if model.isSwitching {
-                CardBackdrop(phase: cardPhase)
-                    .allowsHitTesting(false)
-            }
 
             ZStack {
                 if model.visited.contains(0) {
@@ -174,8 +170,8 @@ struct WorkHubRootView: View {
                         .padding(.bottom, model.bottomInset)
                         // 多任务卡片修饰器（Animatable）：整层
                         // 先 compositingGroup 预合成一张，动画
-                        // 逐帧只按 phase 算 scale/offset/圆角/
-                        // 变暗，网页层不逐帧重绘
+                        // 逐帧只按 phase 算 scale/offset/圆角，
+                        // 网页层不逐帧重绘
                         .modifier(cardFace(for: 0))
                         .zIndex(cardZIndex(for: 0))
                         .allowsHitTesting(model.activeApp == 0 && !model.isSwitching)
@@ -185,8 +181,8 @@ struct WorkHubRootView: View {
                     ScannerRootView(topInset: model.topInset)
                         // 多任务卡片修饰器（Animatable）：整层
                         // 先 compositingGroup 预合成一张，动画
-                        // 逐帧只按 phase 算 scale/offset/圆角/
-                        // 变暗，网页层不逐帧重绘
+                        // 逐帧只按 phase 算 scale/offset/圆角，
+                        // 网页层不逐帧重绘
                         .modifier(cardFace(for: 1))
                         .zIndex(cardZIndex(for: 1))
                         .allowsHitTesting(model.activeApp == 1 && !model.isSwitching)
@@ -198,8 +194,8 @@ struct WorkHubRootView: View {
                         .padding(.bottom, model.bottomInset)
                         // 多任务卡片修饰器（Animatable）：整层
                         // 先 compositingGroup 预合成一张，动画
-                        // 逐帧只按 phase 算 scale/offset/圆角/
-                        // 变暗，网页层不逐帧重绘
+                        // 逐帧只按 phase 算 scale/offset/圆角，
+                        // 网页层不逐帧重绘
                         .modifier(cardFace(for: 2))
                         .zIndex(cardZIndex(for: 2))
                         .allowsHitTesting(model.activeApp == 2 && !model.isSwitching)
@@ -211,8 +207,8 @@ struct WorkHubRootView: View {
                         .padding(.bottom, model.bottomInset)
                         // 多任务卡片修饰器（Animatable）：整层
                         // 先 compositingGroup 预合成一张，动画
-                        // 逐帧只按 phase 算 scale/offset/圆角/
-                        // 变暗，网页层不逐帧重绘
+                        // 逐帧只按 phase 算 scale/offset/圆角，
+                        // 网页层不逐帧重绘
                         .modifier(cardFace(for: 3))
                         .zIndex(cardZIndex(for: 3))
                         .allowsHitTesting(model.activeApp == 3 && !model.isSwitching)
@@ -224,12 +220,11 @@ struct WorkHubRootView: View {
             // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
             // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
             .scaleEffect(enteringScale, anchor: .center)
-            .opacity(enteringOpacity)
             .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
-            // 不缩小不淡出；滑不够回弹恢复原样。
-            .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0),
-                    radius: model.dragOffset > 0 ? 12 : 0, x: -4)
+            // 不缩小不淡出；滑不够回弹恢复原样。整层不挂
+            // shadow：旧版常驻阴影修饰器在放大/切换/右滑后
+            // 会留下阴影残留与黑边，现已删除。
             .allowsHitTesting(model.activeApp != nil)
             // 常驻保证：四个模块首次进入后视图与 @StateObject 模型
             // 一直留在层级里（只改透明度/位移），主程序不退出时
@@ -335,7 +330,7 @@ struct WorkHubRootView: View {
     }
 
     /// 右侧快捷按钮切换软件：iOS 多任务卡片转场——旧卡
-    /// 缩小滑开变暗、新卡从目标方向屏外滑入放大到全屏，
+    /// 缩小滑开、新卡从目标方向屏外滑入放大到全屏，
     /// 圆角随缩放收放，方向按目标在主页顺序中的位置，
     /// 弹簧约 0.55 秒。只动合成变换，模块常驻、登录态
     /// 不变；主页放大进入/右滑回主页/快捷条拖动防误触
@@ -360,7 +355,6 @@ struct WorkHubRootView: View {
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) {
             enteringScale = 1
-            enteringOpacity = 1
             cardFrom = current
             cardTo = target
             cardDirection = toIndex > fromIndex ? 1 : -1
@@ -371,7 +365,7 @@ struct WorkHubRootView: View {
             guard cardGeneration == generation else { return }
             // 弹簧收尾像 iOS 多任务滑动：response 0.52、
             // damping 0.88 近乎无过冲（约 0.3%），phase
-            // 轻微越界由修饰器钳制圆角/变暗、缩放位移
+            // 轻微越界由修饰器钳制圆角、缩放位移
             // 线性外推不跳变；约 0.55 秒基本落定。
             withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
                 cardPhase = 1
@@ -390,30 +384,37 @@ struct WorkHubRootView: View {
     }
 
     /// 打开软件效果：点主页卡片后软件界面由小变大展开——中心
-    /// 放大（scale 0.70→1）+ 淡入（opacity 0→1），弹簧约
-    /// 0.65 秒平滑展开（旧版 0.85 起、0.38 秒太快看不出由
-    /// 小变大）；只做 scale/opacity 合成变换，不对网页层
-    /// 做 3D 变换，玻璃效果保留。右滑返回/快捷条切换不走此
-    /// 动画，常驻与登录态不变。展开中重复点按忽略，防状态错乱。
+    /// 放大（scale 0.70→1、不透明），弹簧约 0.65 秒平滑展开；
+    /// 只做 scale 合成变换，不淡入（旧版 opacity 0→1 会让主页
+    /// 卡片阴影透过软件层、边缘留阴影），不对网页层做 3D
+    /// 变换，玻璃效果保留。右滑返回/快捷条切换不走此动画，
+    /// 常驻与登录态不变。展开中重复点按忽略，防状态错乱；
+    /// 结束无动画精确复位 scale=1，不留缩放残边。
     private func openWithZoom(_ app: HubApp) {
         guard !isOpening, model.activeApp == nil else { return }
         isOpening = true
+        openingGeneration += 1
+        let generation = openingGeneration
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // 先无动画把软件层置为小而透明的起始状态再切入，
-        // 下一帧才启动放大淡入，保证起始帧真实渲染不被合并掉
+        // 先无动画把软件层置为缩小的起始状态再切入，下一帧才
+        // 启动放大，保证起始帧真实渲染不被合并掉
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) {
             enteringScale = 0.70
-            enteringOpacity = 0
         }
         model.open(app.id)
         DispatchQueue.main.async {
+            guard openingGeneration == generation else { return }
             withAnimation(.spring(response: 0.65, dampingFraction: 0.84)) {
                 enteringScale = 1
-                enteringOpacity = 1
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                isOpening = false
+                guard openingGeneration == generation else { return }
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) {
+                    enteringScale = 1
+                    isOpening = false
+                }
             }
         }
     }
@@ -569,7 +570,7 @@ struct WorkHubRootView: View {
                         lineWidth: 1.2))
                     .shadow(color: app.color.opacity(0.12), radius: 6, x: 0, y: 3)
                     // 预合成整卡为一层（静态玻璃渐变+高光边框保留），
-                    // 打开动画只变换软件层，卡片本身不再翻转
+                    // 打开动画只变换软件层，卡片本身不做变换
                     .compositingGroup()
                     .drawingGroup(opaque: false)
                 }
@@ -898,24 +899,22 @@ struct SideSwitcherView: View {
 }
 
 /// 多任务卡片一张（Animatable 修饰器）：phase 0→1 由
-/// SwiftUI 逐帧插值，每帧现算缩放/位移/圆角/变暗。
-/// 旧卡：缩放 1→0.84、向反方向滑开 0.58 屏宽、变暗到
-/// 0.30 退后层；新卡：缩放 0.88→1、从目标方向 0.96
-/// 屏宽外（起始完全在屏外不露边）滑入到 0、变暗
-/// 0.12→0 转亮贴合全屏。中途两卡叠放（新卡在上）、
-/// 上下露出深色衬底，就是 iOS 多任务卡片滑动的样子；
-/// direction=+1（目标在主页顺序靠后）新卡从右侧来。
-/// 圆角随缩放收放：320×(1-缩放) 钳 0~44，卡片态约
-/// 38~44pt、贴合全屏时 0，起止帧与全屏严丝合缝不跳。
+/// SwiftUI 逐帧插值，每帧现算缩放/位移/圆角。
+/// 旧卡：缩放 1→0.84、向反方向滑开 0.58 屏宽退后层；
+/// 新卡：缩放 0.88→1、从目标方向 0.96 屏宽外（起始完全
+/// 在屏外不露边）滑入到 0、贴合全屏。中途两卡叠放（新卡
+/// 在上），就是 iOS 多任务卡片滑动的样子；direction=+1
+/// （目标在主页顺序靠后）新卡从右侧来。圆角随缩放收放：
+/// 320×(1-缩放) 钳 0~44，卡片态约 38~44pt、贴合全屏时
+/// 0，起止帧与全屏严丝合缝不跳。无变暗遮罩、无描边、
+/// 无阴影、无深色衬底，卡片外白底，不留黑边/阴影残留。
 /// 性能：content 先垫白底（卡片实体，网页模块顶部留白
-/// 区不透衬底）再 compositingGroup 预合成一张（常驻
-/// 结构不变，不因转场增删修饰器而重建 WKWebView/丢
-/// 登录态），变暗/描边是预合成之外的单层、只动
-/// opacity，圆角 clip 常驻（闲置半径 0），每帧只动
-/// scale/offset/opacity/clip 半径，无滤镜/阴影/3D，
-/// content 本身不重算、网页层不逐帧重绘，目标 60fps。
-/// 弹簧 phase 轻微越界时缩放/位移线性外推、圆角/变暗
-/// 钳制，不跳变不露背面。
+/// 区不透底）再 compositingGroup 预合成一张（常驻结构
+/// 不变，不因转场增删修饰器而重建 WKWebView/丢登录态），
+/// 圆角 clip 常驻（闲置半径 0），每帧只动
+/// scale/offset/clip 半径，无滤镜/阴影/3D，content 本身
+/// 不重算、网页层不逐帧重绘，目标 60fps。弹簧 phase
+/// 轻微越界时缩放/位移线性外推、圆角钳制，不跳变。
 private struct CardFaceModifier: ViewModifier, Animatable {
     enum Role { case idle, from, to }
 
@@ -930,12 +929,9 @@ private struct CardFaceModifier: ViewModifier, Animatable {
     }
 
     func body(content: Content) -> some View {
-        let pc = min(max(phase, 0), 1)
         let width = UIScreen.main.bounds.width
         var scale: CGFloat = 1
         var offsetX: CGFloat = 0
-        var dim: Double = 0
-        var cardAmount: Double = 0
         var opacity = idleOpacity
         switch role {
         case .idle:
@@ -943,14 +939,10 @@ private struct CardFaceModifier: ViewModifier, Animatable {
         case .from:
             scale = 1 - 0.16 * phase
             offsetX = -direction * width * 0.58 * phase
-            dim = 0.30 * Double(pc)
-            cardAmount = Double(pc)
             opacity = 1
         case .to:
             scale = 0.88 + 0.12 * phase
             offsetX = direction * width * 0.96 * (1 - phase)
-            dim = 0.12 * Double(1 - pc)
-            cardAmount = Double(1 - pc)
             opacity = 1
         }
         let radius = min(max(320 * (1 - scale), 0), 44)
@@ -959,45 +951,10 @@ private struct CardFaceModifier: ViewModifier, Animatable {
         return content
             .background(Color.white)
             .compositingGroup()
-            .overlay {
-                Color.black.opacity(dim)
-                    .allowsHitTesting(false)
-            }
             .clipShape(shape)
-            .overlay {
-                shape.stroke(Color.white.opacity(0.35 * cardAmount),
-                             lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
             .scaleEffect(scale, anchor: .center)
             .opacity(opacity)
             .offset(x: offsetX)
-    }
-}
-
-/// 多任务卡片转场衬底（Animatable）：深色静态渐变只
-/// 栅格一次，opacity 随 phase 中途露出、起止淡没
-/// （min(1, sin(π·phase)×2.2)，约 15%~85% 全显），
-/// 卡片缩小滑开时从缝隙露出，衬出叠放层次；不用实时
-/// 毛玻璃模糊，零逐帧滤镜成本。
-private struct CardBackdrop: View, Animatable {
-    var phase: CGFloat
-
-    var animatableData: CGFloat {
-        get { phase }
-        set { phase = newValue }
-    }
-
-    var body: some View {
-        let pc = min(max(phase, 0), 1)
-        let opacity = min(1, sin(pc * .pi) * 2.2)
-        LinearGradient(
-            colors: [Color(red: 0.07, green: 0.08, blue: 0.13),
-                     Color(red: 0.15, green: 0.14, blue: 0.23)],
-            startPoint: .topLeading, endPoint: .bottomTrailing)
-            .opacity(Double(opacity))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
     }
 }
 
