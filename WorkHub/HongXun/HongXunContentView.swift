@@ -136,6 +136,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             pushVinTapScanSetting()
         }
     }
+    /// 鸿讯检测提示（底部小条）：默认关闭，账号页开关独立持久化。
+    @Published var diagEnabled: Bool {
+        didSet { UserDefaults.standard.set(diagEnabled, forKey: "hongxun.diag.enabled") }
+    }
     /// VIN 框点击请求打开扫码的回调（HongXunContentView 设置）。
     var onRequestScan: (() -> Void)?
     /// 本次扫码是否由点 VIN 框触发（取消后下一次点框放行手输）。
@@ -167,10 +171,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     override init() {
         UserDefaults.standard.register(defaults: ["hongxun.autofill.enabled": true,
                                                   "hongxun.autologin.enabled": true,
-                                                  "hongxun.vintapscan.enabled": true])
+                                                  "hongxun.vintapscan.enabled": true,
+                                                  "hongxun.diag.enabled": false])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "hongxun.autofill.enabled")
         autoLoginEnabled = UserDefaults.standard.bool(forKey: "hongxun.autologin.enabled")
         vinTapScanEnabled = UserDefaults.standard.bool(forKey: "hongxun.vintapscan.enabled")
+        diagEnabled = UserDefaults.standard.bool(forKey: "hongxun.diag.enabled")
         savedUsername = HongXunCredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 持久化数据存储（切勿改 nonPersistent）：Cookie / localStorage
@@ -3092,6 +3098,7 @@ struct HongXunContentView: View {
             }
         }
         .overlay(alignment: .bottom) {
+            if model.diagEnabled {
             Text(model.vinTapDiag)
                 .font(.caption2)
                 .foregroundStyle(.white)
@@ -3100,6 +3107,7 @@ struct HongXunContentView: View {
                 .background(Color.black.opacity(0.65), in: Capsule())
                 .padding(.bottom, 8)
                 .allowsHitTesting(false)
+            }
         }
         .animation(.easeInOut(duration: 0.2), value: model.toast)
         .fullScreenCover(isPresented: $model.showingScanner) {
@@ -3228,6 +3236,7 @@ struct HongXunContentView: View {
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
+                    Toggle("鸿讯检测提示", isOn: $model.diagEnabled)
                 } footer: {
                     Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填全部车架号并自动点确认；扫码取消后下一次点框可手动输入。")
                 }
