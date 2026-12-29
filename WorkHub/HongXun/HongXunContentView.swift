@@ -3056,7 +3056,11 @@ struct HongXunScannerView: UIViewControllerRepresentable {
 
 // MARK: - 主界面
 
-struct HongXunContentView: View {
+/// Equatable 恒等：无外部参数，根视图状态变化不连带重算
+/// 本模块 body（内部 @StateObject/@State/@AppStorage 变化
+/// 仍照常更新）；常驻结构与登录态不变。
+struct HongXunContentView: View, Equatable {
+    static func == (lhs: HongXunContentView, rhs: HongXunContentView) -> Bool { true }
     @StateObject private var model = HongXunWebViewModel()
     @State private var showingAccount = false
     @State private var showingRecords = false
