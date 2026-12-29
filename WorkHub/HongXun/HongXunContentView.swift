@@ -836,6 +836,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 0.50 兜底）点按拦截网页慢扫码、开原生扫码；点进 VIN 框左侧
     /// 自动填车架号（当前页 VIN 优先于上次扫描），不开扫码不弹键盘；
     /// 其它框左半框手动输入；库位框与登录框不扫不填、直接放行。
+    /// 移车待检红框例外：扫VIN码整行只自动填页面完整 VIN、
+    /// 不打开扫描，电检库位放行手动下拉选；同类选择框不误开扫描。
     /// 扫码取消后下一次点框放行手动输入（10 秒内有效、消费一次）。
     /// 状态存 window 级，与扫码回填脚本共享去重登记。
     static func vinTapScript(enabled: Bool) -> String {
@@ -1102,6 +1104,53 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             out.nonVin = bestNon < 24 && bestNon <= bestVin && bestNon <= bestScan;
             out.scanVin = bestScan < 24 && bestScan <= bestNon;
             return out;
+          }
+          // 选择/下拉框（电检库位、目的库位等「请选择…」及
+          // picker/select 组件）：整行放行手动选择，永不误开扫描。
+          // 只看点按所在小行（高<=80、文字<=40），多行表单大容器
+          // 里别行的「请选择」不串行误伤扫VIN码行。
+          function isSelectLike(target, tapped){
+            if (tapped && hasNonVinHint(vinHintText(tapped))) return true;
+            if (tapped && vinHintText(tapped).indexOf('请选择') >= 0) return true;
+            var cur = target;
+            for (var depth = 0; depth < 5 && cur; depth++) {
+              var tag = (cur.tagName || '').toUpperCase();
+              if (tag === 'SELECT' || tag === 'UNI-PICKER') return true;
+              var role = ((cur.getAttribute && cur.getAttribute('role')) || '').toLowerCase();
+              var haspopup = ((cur.getAttribute && cur.getAttribute('aria-haspopup')) || '').toLowerCase();
+              if (role === 'combobox' || role === 'listbox'
+                  || haspopup === 'true' || haspopup === 'listbox') return true;
+              var cls = (((cur.className || '') + '') + ' ' + (cur.id || '')).toLowerCase();
+              if (depth < 3 && /(^|[^a-z])(picker|select|dropdown|cascader)([^a-z]|$)/.test(cls)) return true;
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var txt = ((cur.textContent || '') + '').replace(/\\s+/g, '');
+              if (r && r.height > 0 && r.height <= 80 && txt.length <= 40
+                  && txt.indexOf('请选择') >= 0) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          // 扫VIN码行（移车待检「扫VIN码 / 请扫车辆VIN码」）：
+          // 整行只自动填页面 VIN，左半右半都不打开扫描。
+          // 同样只认小行文字，避免别行标签串行。
+          function isScanVinRow(target, tapped, bands){
+            if (bands && bands.scanVin) return true;
+            if (tapped) {
+              var hint = vinHintText(tapped);
+              if (hint.indexOf('请扫') >= 0 && hint.indexOf('VIN') >= 0) return true;
+            }
+            var cur = target;
+            for (var depth = 0; depth < 5 && cur; depth++) {
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var txt = ((cur.textContent || '') + '').replace(/\\s+/g, '').replace(/^\\*/, '');
+              if (r && r.height > 0 && r.height <= 80 && txt.length <= 40
+                  && (txt.indexOf('扫VIN码') >= 0
+                      || (txt.indexOf('请扫') >= 0 && txt.indexOf('VIN') >= 0))) {
+                return true;
+              }
+              cur = cur.parentElement;
+            }
+            return false;
           }
           // 事件委托挂 document（capture）：不绑单个元素，
           // SPA 重渲染换掉输入框也不失效。同水平带收紧 ±10，
@@ -1440,7 +1489,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 真实编辑插入；尝试成败都登记（失败同一次点按不反复
           // insertText），成功另登记去重。程序聚焦打标记，软抑制
           // focusin 拦截不误伤本次填入自己的 focus。
-          function fillInto(inp, v){
+          function fillInto(inp, v, skipSearch){
             window.__vwmsLastFillAttemptAt = Date.now();
             window.__vwmsLastFillAttemptVin = v;
             window.__vwmsLastFillAttemptEl = inp;
@@ -1474,7 +1523,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               window.__vwmsLastAutoFillEl = inp;
               window.__vwmsLastVin = v;
               window.__vwmsLastVinAt = Date.now();
-              scheduleSearchAfterFill(inp, v);
+              // 移车待检扫VIN码只自动填，不自动搜索/确认。
+              if (!skipSearch) scheduleSearchAfterFill(inp, v);
             }
             return filled;
           }
@@ -1527,6 +1577,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             // 防回填后网页靠合成点击/自动聚焦重开它自己的慢扫码。
             // 窗口外合成事件放行（自动点「确认」等不受影响）。
             if (e && !e.isTrusted) {
+              // 选择/下拉框（电检库位等）的合成点击一律放行，
+              // 不被软抑制拦下，下拉才能正常打开。
+              if (isSelectLike(target, tappedInput(target))) return false;
               if (Date.now() < window.__vwmsVinTapSuppressUntil
                   && !isActionButton(target)) {
                 // 只拦落在 VIN 框本身/占位/扫VIN码行/红框图标区
@@ -1554,6 +1607,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (Date.now() < window.__vwmsVinTapHardSuppressUntil
                 && !isActionButton(target)) {
               var htapped = tappedInput(target);
+              if (isSelectLike(target, htapped)) return false;
               if (htapped && (isNonVinInput(htapped) || isLoginInput(htapped))) return false;
               var hel = findVinInput(target, cx, cy);
               if (hel || labelBandMatch(target).scanVin) {
@@ -1572,6 +1626,45 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             if (tapped && isNonVinInput(tapped)) { diag('点框判定：库位框放行'); return false; }
             if (tapped && isLoginInput(tapped)) { diag('点框判定：登录框放行'); return false; }
             var bands = labelBandMatch(target);
+            // 电检库位/目的库位等选择框：放行手动下拉选择，
+            // 右半框也不打开扫描。
+            if (isSelectLike(target, tapped)) { diag('点框判定：选择框放行手动选'); return false; }
+            // 移车待检扫VIN码行：整行（左半右半含扫码图标）只
+            // 自动填页面完整 VIN，不打开扫描、不自动搜索/确认；
+            // 电检库位由他手动选。页面 VIN 须完整17位校验通过且
+            // 唯一/标注明确（pageVin），多车或无 VIN 时吞掉点按
+            // 也不开扫描，防网页慢扫码被触发。
+            if (isScanVinRow(target, tapped, bands)) {
+              var svPv = pageVin();
+              // 移车待检表单特征：同页同时有扫VIN码与电检库位。
+              // 其它页扫VIN码且页面无 VIN 时不拦截，仍可右半框扫码，
+              // 不误伤原流程；移车待检页则无论如何不开扫描。
+              var svBody = ((document.body && document.body.innerText) || '')
+                .replace(/\\s+/g, '');
+              var svMoveForm = svBody.indexOf('扫VIN码') >= 0
+                && svBody.indexOf('电检库位') >= 0;
+              if (svPv || svMoveForm) {
+              var svInp = (tapped && (tapped.tagName === 'INPUT' || tapped.tagName === 'TEXTAREA'))
+                ? tapped : realInputFor(target, cy);
+              if (e) { e.preventDefault(); e.stopPropagation(); }
+              if (!svInp || isNonVinInput(svInp) || isLoginInput(svInp)) {
+                diag('点框判定：扫VIN码行无可填框，不开扫描');
+                return true;
+              }
+              if (!svPv) {
+                diag('点框判定：扫VIN码行页面VIN不明确，不填不开扫描');
+                return true;
+              }
+              if (normVal(svInp.value) === normVal(svPv)) {
+                diag('点框判定：扫VIN码已填页面VIN');
+                try { svInp.blur(); } catch(err) {}
+                return true;
+              }
+              diag('点框判定：扫VIN码只自动填页面VIN，不开扫描');
+              fillInto(svInp, svPv, true);
+              return true;
+              }
+            }
             var el = tapped || findVinInput(target, cx, cy);
             // 占位文字兜底：右侧图标/占位 div 与输入框不在同一容器时，
             // 按同水平带 ±10 内有 VIN 查询框文字认定 VIN 行。
