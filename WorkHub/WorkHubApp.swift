@@ -30,6 +30,10 @@ final class HubModel: ObservableObject {
     /// nil = 主页；0 上汽仓储 / 1 车架号扫码 / 2 荣威预调表 / 3 鸿讯物流
     @Published var activeApp: Int? = nil {
         didSet {
+            // 同值重复赋值不发通知：tabChanged 的监听方（相机启停、
+            // 定位、预调表重绘）都是同步重活，重复触发会在切换
+            // 首帧叠加成一次卡顿。
+            guard oldValue != activeApp else { return }
             NotificationCenter.default.post(
                 name: Notification.Name("WorkHub.tabChanged"),
                 object: nil,
@@ -55,17 +59,47 @@ final class HubModel: ObservableObject {
     /// 期间重新进入软件则作废，避免刚进软件又被踢回主页/状态错乱。
     private(set) var navGeneration = 0
 
+    /// 软件键盘是否在屏：收键盘前先看它。没键盘时对所有窗口
+    /// endEditing(true) 会递归遍历四个常驻模块的视图树找第一
+    /// 响应者，纯属切换首帧的无谓开销；有键盘才走原路径。
+    private var keyboardVisible = false
+
+    init() {
+        NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.keyboardVisible = true }
+        NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.keyboardVisible = false }
+    }
+
     func open(_ id: Int) {
         navGeneration += 1
-        visited.insert(id)
-        dragOffset = 0
-        activeApp = id
+        // 只写真正变化的值：@Published 同值赋值照样发
+        // objectWillChange，根视图连同四个常驻模块会被重复
+        // 失效重算（visited 已含该 id、dragOffset 已是 0 时
+        // 旧版每次切换都白写两次）。
+        if !visited.contains(id) { visited.insert(id) }
+        if dragOffset != 0 { dragOffset = 0 }
+        if activeApp != id { activeApp = id }
     }
 
     /// 收起键盘：编辑状态（预调表单元格/仓储输入框/扫码设置）下
     /// 第一响应者在将被隐藏的软件层里，不主动收键盘的话返回主页后
     /// 键盘还占着下半屏、主页布局被顶走，表现为白界面。
     func dismissKeyboard() {
+        guard keyboardVisible else {
+            // 无软件键盘：只让第一响应者辞职（直达响应链，不遍历
+            // 视图树），焦点不留在将被隐藏的模块里；无第一响应者
+            // 时系统直接无操作。行为与旧版 endEditing 一致。
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
+            return
+        }
+        keyboardVisible = false
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
@@ -79,9 +113,10 @@ final class HubModel: ObservableObject {
         dismissKeyboard()
         // 直接复位：dragOffset 强制归零，activeApp 切回主页。
         // 不用 disablesAnimations 事务（与 opacity/zIndex 同事务切换
-        // 疑似留下白底合成层残留盖住主页）。
-        dragOffset = 0
-        activeApp = nil
+        // 疑似留下白底合成层残留盖住主页）。同值不重复写，
+        // 避免 @Published 重复失效（见 open）。
+        if dragOffset != 0 { dragOffset = 0 }
+        if activeApp != nil { activeApp = nil }
     }
 }
 
@@ -165,7 +200,10 @@ struct WorkHubRootView: View {
 
             ZStack {
                 if model.visited.contains(0) {
+                    // equatable：根状态变化（切换/转场/安全区）不连带
+                    // 重算常驻模块 body，模块内部状态变化照常更新
                     VWMSContentView()
+                        .equatable()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         // 多任务卡片修饰器（Animatable）：整层
@@ -178,7 +216,9 @@ struct WorkHubRootView: View {
                         .accessibilityHidden(model.activeApp != 0)
                 }
                 if model.visited.contains(1) {
-                    ScannerRootView(topInset: model.topInset)
+                    ScannerRootView(topInset: model.topInset,
+                                    isActive: model.activeApp == 1)
+                        .equatable()
                         // 多任务卡片修饰器（Animatable）：整层
                         // 先 compositingGroup 预合成一张，动画
                         // 逐帧只按 phase 算 scale/offset/圆角，
@@ -190,6 +230,7 @@ struct WorkHubRootView: View {
                 }
                 if model.visited.contains(2) {
                     YuDiaoBiaoContentView()
+                        .equatable()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         // 多任务卡片修饰器（Animatable）：整层
@@ -203,6 +244,7 @@ struct WorkHubRootView: View {
                 }
                 if model.visited.contains(3) {
                     HongXunContentView()
+                        .equatable()
                         .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
                         // 多任务卡片修饰器（Animatable）：整层
@@ -230,9 +272,17 @@ struct WorkHubRootView: View {
             // 一直留在层级里（只改透明度/位移），主程序不退出时
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
 
-            if let active = model.activeApp, model.dragOffset == 0, !isOpening, !model.isSwitching {
+            // 快捷条在模块内常驻挂载，转场/打开/右滑期间只改
+            // 透明度与命中，不拆装：旧版条件插入/移除会在切换
+            // 首尾各拆建一次毛玻璃层并触发 onDisappear 状态重置，
+            // 与卡片动画抢同一帧。回主页才真正移除。
+            if let active = model.activeApp {
+                let switcherShown = model.dragOffset == 0 && !isOpening && !model.isSwitching
                 SideSwitcherView(active: active, apps: apps, model: model,
                                  onSwitch: { switchWithCards(to: $0) })
+                    .opacity(switcherShown ? 1 : 0)
+                    .allowsHitTesting(switcherShown)
+                    .accessibilityHidden(!switcherShown)
                     .zIndex(9)
             }
 
@@ -253,10 +303,21 @@ struct WorkHubRootView: View {
                 withAnimation(.easeOut(duration: 0.35)) { showSplash = false }
             }
         }
-        .onChange(of: model.activeApp) { _, newValue in
+        .onChange(of: model.activeApp) { oldValue, newValue in
             if newValue == nil { model.dismissKeyboard() }
-            applyWindowStyle()
-            installEdgePan()
+            // 窗口外观只取决于「是不是扫码页」：模块间切换
+            // （上汽↔鸿讯↔预调表）外观不变，不重复设置
+            // overrideUserInterfaceStyle 触发整窗 trait 传播、
+            // 也不重复读安全区异步回写引发二次重算。
+            if (oldValue == 1) != (newValue == 1) || oldValue == nil {
+                applyWindowStyle()
+            }
+            // 左边缘手势在 onAppear 已装到窗口，模块间切换
+            // 不重复遍历窗口查找；从主页进模块时补装一次
+            // 兜底（窗口在启动后才就绪的情形）。
+            if oldValue == nil, newValue != nil {
+                installEdgePan()
+            }
         }
     }
 
@@ -290,8 +351,13 @@ struct WorkHubRootView: View {
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows where window.isKeyWindow {
-                window.overrideUserInterfaceStyle = style
-                if model.activeApp != 1 { window.backgroundColor = .white }
+                // 同值不重复赋值，避免无谓的 trait 传播/重绘
+                if window.overrideUserInterfaceStyle != style {
+                    window.overrideUserInterfaceStyle = style
+                }
+                if model.activeApp != 1, window.backgroundColor != .white {
+                    window.backgroundColor = .white
+                }
                 // 安全区只读主窗口、异步赋值，避免在视图更新中改
                 // @Published 触发重绘循环/布局异常（键盘窗口等非主
                 // 窗口的安全区会把主页内容顶出屏幕）。
@@ -344,42 +410,63 @@ struct WorkHubRootView: View {
         let toIndex = order.firstIndex(of: target) ?? target
         cardGeneration += 1
         let generation = cardGeneration
-        model.isSwitching = true
         model.dismissKeyboard()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // 全部转场状态（含 isSwitching）在同一个无动画事务里
+        // 一次写完，只失效重算一次；旧版先单独写 isSwitching
+        // 再写一组 @State 再 open（内含多次 @Published），
+        // 同一点击里根视图被反复失效、快捷条先拆一次，
+        // 首帧被状态 churn 占满，表现为点下去卡一下。
         // 先无动画把新卡置于屏外起始位（缩放 0.88、圆角
         // 卡片态，完全在屏外不露边）、旧卡正对原位，再切
-        // activeApp（新模块首次进入也在此常驻挂载），等
-        // 两帧让预合成/新模块首帧先提交再动，避免首帧
-        // 挂载+栅格与动画抢同一帧、起步掉帧。
+        // activeApp（新模块首次进入也在此常驻挂载），等一帧
+        // 让起始帧先提交再动（旧版等两帧，旧卡静止两帧本身
+        // 就是可感知的停顿；一帧足够提交起始帧，新卡栅格
+        // 在滑入过程中由合成层完成）。
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) {
-            enteringScale = 1
+            if enteringScale != 1 { enteringScale = 1 }
             cardFrom = current
             cardTo = target
             cardDirection = toIndex > fromIndex ? 1 : -1
             cardPhase = 0
+            model.isSwitching = true
         }
         model.open(target)
-        CardFrameWaiter.wait(frames: 2) {
+        CardFrameWaiter.wait(frames: 1) {
             guard cardGeneration == generation else { return }
             // 弹簧收尾像 iOS 多任务滑动：response 0.52、
             // damping 0.88 近乎无过冲（约 0.3%），phase
             // 轻微越界由修饰器钳制圆角、缩放位移
             // 线性外推不跳变；约 0.55 秒基本落定。
-            withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+            // 复位挂动画完成回调，不再用固定 0.68 秒计时器：
+            // 掉帧时固定时刻复位会把未落定的弹簧硬 snap 到
+            // 终点（尾部卡一下），正常时又让快捷条晚回来。
+            // 另留 1.2 秒兜底计时器防完成回调不来时
+            // isSwitching 卡死；复位幂等，先到者生效。
+            withAnimation(.spring(response: 0.52, dampingFraction: 0.88),
+                          completionCriteria: .logicallyComplete) {
                 cardPhase = 1
+            } completion: {
+                finishCardSwitch(generation: generation)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.68) {
-                guard cardGeneration == generation else { return }
-                var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) {
-                    cardFrom = nil
-                    cardTo = nil
-                    cardPhase = 0
-                    model.isSwitching = false
-                }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                finishCardSwitch(generation: generation)
             }
+        }
+    }
+
+    /// 卡片转场复位（幂等）：动画完成回调与兜底计时器
+    /// 谁先到谁复位，另一路因 cardFrom 已空直接返回，
+    /// 不重复写状态、不重复失效重算。
+    private func finishCardSwitch(generation: Int) {
+        guard cardGeneration == generation, cardFrom != nil else { return }
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) {
+            cardFrom = nil
+            cardTo = nil
+            cardPhase = 0
+            model.isSwitching = false
         }
     }
 
@@ -405,17 +492,28 @@ struct WorkHubRootView: View {
         model.open(app.id)
         DispatchQueue.main.async {
             guard openingGeneration == generation else { return }
-            withAnimation(.spring(response: 0.65, dampingFraction: 0.84)) {
+            // 复位挂动画完成回调（同卡片转场）：固定 0.7 秒
+            // 计时器在掉帧时会硬 snap 未落定的弹簧；1.2 秒
+            // 兜底防回调不来时 isOpening 卡死、快捷条不回来。
+            withAnimation(.spring(response: 0.65, dampingFraction: 0.84),
+                          completionCriteria: .logicallyComplete) {
                 enteringScale = 1
+            } completion: {
+                finishOpening(generation: generation)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                guard openingGeneration == generation else { return }
-                var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) {
-                    enteringScale = 1
-                    isOpening = false
-                }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                finishOpening(generation: generation)
             }
+        }
+    }
+
+    /// 打开放大复位（幂等）：完成回调与兜底计时器先到者生效。
+    private func finishOpening(generation: Int) {
+        guard openingGeneration == generation, isOpening else { return }
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) {
+            enteringScale = 1
+            isOpening = false
         }
     }
 
@@ -945,7 +1043,10 @@ private struct CardFaceModifier: ViewModifier, Animatable {
             offsetX = direction * width * 0.96 * (1 - phase)
             opacity = 1
         }
-        let radius = min(max(320 * (1 - scale), 0), 44)
+        // 圆角量化到整数 pt：clipShape 半径每帧微变会让
+        // 蒙版每帧重栅格，量化后只在整数变化时更新蒙版，
+        // 视觉无差、逐帧合成开销减半以上。
+        let radius = min(max(320 * (1 - scale), 0), 44).rounded()
         let shape = RoundedRectangle(cornerRadius: radius,
                                      style: .continuous)
         return content
@@ -1003,9 +1104,12 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
         case .began:
             // 编辑中右滑：先收键盘，跟手过渡时主页不被键盘顶走
             model.dismissKeyboard()
-            model.dragOffset = min(max(dx, 0), width)
+            let offset = min(max(dx, 0), width)
+            if model.dragOffset != offset { model.dragOffset = offset }
         case .changed:
-            model.dragOffset = min(max(dx, 0), width)
+            // 同值不重复写 @Published，避免手势回调重复失效重算
+            let offset = min(max(dx, 0), width)
+            if model.dragOffset != offset { model.dragOffset = offset }
         case .ended:
             // 滑过 1/3 屏或快速甩动：滑出完成回主页；否则回弹
             if dx > width * 0.33 || (dx > 60 && pan.velocity(in: pan.view).x > 500) {
