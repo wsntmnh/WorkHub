@@ -326,19 +326,6 @@ struct WorkHubRootView: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                Button {
-                    homeLocked.toggle()
-                } label: {
-                    Label(homeLocked ? "已锁定" : "锁定排序",
-                          systemImage: homeLocked ? "lock.fill" : "lock.open")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(homeLocked ? Color.orange : Color.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color(red: 0.95, green: 0.96, blue: 0.97),
-                                    in: Capsule())
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
@@ -418,6 +405,11 @@ struct WorkHubRootView: View {
     private var homeSettingsSheet: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("主页排序锁定", isOn: $homeLocked)
+                } footer: {
+                    Text("锁定后主页卡片隐藏上移/下移排序按钮防误触；关掉锁定可调整四个软件顺序。")
+                }
                 Section {
                     Toggle("上汽检测提示", isOn: $vwmsDiagEnabled)
                     Toggle("鸿讯检测提示", isOn: $hongxunDiagEnabled)
