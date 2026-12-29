@@ -595,14 +595,18 @@ struct SideSwitcherView: View {
                     }
                     .padding(.vertical, 14)
                     .frame(width: 76)
-                    .background(Color.white.opacity(0.88),
+                    .background(.ultraThinMaterial,
+                                in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22))
+                    .background(LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.12)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
                                 in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22))
                     .overlay(UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22).stroke(
                         LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.2)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing),
                         lineWidth: 1))
-                    // 整层先合成再位移，拖动时不逐个子视图重绘出残影
-                    .drawingGroup()
+                    // 整层合成再位移防拖动残影；不用 drawingGroup
+                    // （默认不透明栅格化会把圆角外填成黑底）
+                    .compositingGroup()
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 8)
                             .onChanged { value in
@@ -636,14 +640,17 @@ struct SideSwitcherView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(Color.blue)
                             .frame(width: 18, height: 64)
-                            .background(Color.white.opacity(0.88),
+                            .background(.ultraThinMaterial,
+                                        in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
+                            .background(LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.12)],
+                                                       startPoint: .topLeading, endPoint: .bottomTrailing),
                                         in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
                             .overlay(UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9).stroke(
                                 Color.white.opacity(0.8), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     // 把手跟随面板偏移：拖到哪收起把手就在哪，展开不跳位
-                    .drawingGroup()
+                    .compositingGroup()
                     .offset(y: baseY)
                     .animation(nil, value: switcherDragY)
                     .transition(.identity)
