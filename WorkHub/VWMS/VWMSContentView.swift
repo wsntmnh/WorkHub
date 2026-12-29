@@ -716,7 +716,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var bodyText = (document.body.innerText||'');
           var isNoPlan = bodyText.indexOf('无计划移位') >= 0;
           // 阶段隔离：开始驳运只在驳运页自动点；扫描页只选择/确认；
-          // 查询/检查页只确认；无计划只确认一次。
+          // 查询/检查页只确认；无计划点匹配 VIN 的选择/确认一次后停。
           var isTransfer = !isNoPlan && (bodyText.indexOf('下线驳运') >= 0 || bodyText.indexOf('入库驳运') >= 0);
           var isScanPage = bodyText.indexOf('下线扫描') >= 0 || bodyText.indexOf('入库扫描') >= 0;
           var isQueryPage = !isTransfer && !isScanPage && (bodyText.indexOf('库存查询') >= 0 || bodyText.indexOf('入库检查') >= 0 || bodyText.indexOf('车辆查询') >= 0);
@@ -834,7 +834,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               });
           }
           // 填入前记录已有「确认」集合，之后只点新出现的确认。
-          var autoNames = isNoPlan ? ['确认'] : (isTransfer ? ['确认','选择','开始驳运'] : (isQueryPage ? ['确认'] : ['确认','选择']));
+          var autoNames = isNoPlan ? ['确认','选择'] : (isTransfer ? ['确认','选择','开始驳运'] : (isQueryPage ? ['确认'] : ['确认','选择']));
           var preExistingConfirms = namedButtons(autoNames);
           var preConfirmSigs = preExistingConfirms.map(confirmSig);
           var __oldIM = target.getAttribute('inputmode'); target.setAttribute('inputmode','none');
@@ -867,10 +867,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (window.__vwmsFillToken !== fillToken) return 'superseded';
             if (location.href !== startHref) return (clicked['确认'] || clicked['选择'] || clicked['开始驳运']) ? 'confirmed' : 'filled';
             var acted = false;
-            // 无计划移位：只点「确认」一次，禁用「选择/开始驳运」自动点击。
-            if (!isNoPlan && !isQueryPage && !clicked['选择']) {
+            // 无计划移位：弹窗「选择」须匹配本次后6位才点，点一次立即停，
+            // 不再点「开始驳运」/「确认」，避免二次提交。
+            if (!isQueryPage && !clicked['选择']) {
               var sel = newNamedButton(['选择'], preExistingConfirms, preConfirmSigs, true);
-              if (sel) { tapEl(sel); clicked['选择'] = true; acted = true; }
+              if (sel) { tapEl(sel); clicked['选择'] = true; acted = true;
+                if (isNoPlan) return 'confirmed'; }
             }
             if (isTransfer && !acted && clicked['选择'] && !clicked['开始驳运']) {
               var start = newNamedButton(['开始驳运'], preExistingConfirms, preConfirmSigs, true);
@@ -879,7 +881,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (!acted && !clicked['确认'] && !clicked['选择']) {
               var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, true);
               if (btn) { tapEl(btn); clicked['确认'] = true; acted = true;
-                // 无计划移位点完确认立即停，不再轮询等后续按钮。
+                // 无计划移位点完确认立即停，不再轮询等后续按钮（含开始驳运）。
                 if (isNoPlan) return 'confirmed'; }
             }
             if (clicked['开始驳运']) return 'confirmed';
