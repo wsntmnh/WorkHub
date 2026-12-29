@@ -513,9 +513,15 @@ struct SideSwitcherView: View {
     let model: HubModel
     @State private var switcherExpanded = false
     @State private var switcherWork: DispatchWorkItem?
+    /// 已提交位置（持久化）：只在松手时写一次，拖动中绝不写
+    /// （旧版 onChanged 每帧写多个 @State，整面板含毛玻璃每帧重建）。
     @AppStorage("workhub.switcher.y") private var switcherY: Double = 0
-    @State private var switcherDragY: Double = 0
-    @State private var switcherDragging = false
+    /// 临时拖动量：@GestureState 只驱动 offset transform，松手自动归零；
+    /// offset = 已提交位置 + 临时量（成熟方案的 committed + gesture）。
+    @GestureState private var switcherDragY: Double = 0
+    /// 本次拖动是否已做过一次性处理（取消收起定时器）：只在起拖时
+    /// 写一次，避免每帧写 @State 触发整层重绘。
+    @State private var switcherDragStarted = false
     /// 拖动防误触锁存：拖动达到 8pt 即置位，拦截松手时随即到达的
     /// Button 点击（展开/扫码/切换软件）；松手后 0.3 秒自动解除，
     /// 正常轻点（位移不足 8pt）不置位、照常启动。
@@ -536,6 +542,18 @@ struct SideSwitcherView: View {
     private func clampedY(_ y: Double, screenHeight: Double) -> Double {
         let limit = max(screenHeight / 2 - panelHeight / 2 - 12, 0)
         return min(max(y, -limit), limit)
+    }
+
+    /// 拖动中的橡皮筋阻尼：界内 1:1 跟手，越界后只跟随超出量的
+    /// 约 1/3（上限再多 56pt），不再像旧版硬 clamp 到界突然粘住、
+    /// 手指继续动面板纹丝不动；松手弹簧吸附回合法范围。
+    private func rubberBandedY(_ y: Double, screenHeight: Double) -> Double {
+        let limit = max(screenHeight / 2 - panelHeight / 2 - 12, 0)
+        let magnitude = abs(y)
+        guard magnitude > limit else { return y }
+        let excess = magnitude - limit
+        let damped = limit + min(excess * 0.32, 56)
+        return y < 0 ? -damped : damped
     }
 
     /// 排 3 秒无操作自动收起（展开、拖动结束都重新排，拖动中取消）
@@ -563,21 +581,50 @@ struct SideSwitcherView: View {
     /// 的正常轻点不进此手势（minimumDistance 8），照常启动。
     private func switcherDragGesture(screenHeight: Double,
                                      rescheduleCollapse: Bool) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+        // minimumDistance 小阈值 2：旧版 8 使手势识别瞬间 translation
+        // 已约 8pt、面板起拖先跳一截；2pt 起拖近乎无跳变，轻点仍由
+        // Button 同时识别，拖过 8pt 才锁存取消点击防误触。
+        // coordinateSpace .global：旧版默认 .local，面板被 offset 移动
+        // 后本地坐标原点跟着动，translation 反馈抖动、跟手发涩。
+        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating($switcherDragY) { value, state, transaction in
+                // 拖动中无动画 1:1 跟随，不让隐式动画拖出残影/滞后
+                transaction.animation = nil
+                state = value.translation.height
+            }
             .onChanged { value in
-                if hypot(value.translation.width, value.translation.height) >= 8 {
+                // 一次性处理只在起拖时做：旧版每帧写 @State + 取消
+                // 定时器，整面板（含毛玻璃）每帧重建是卡顿主因之一。
+                if !switcherDragStarted {
+                    switcherDragStarted = true
+                    switcherWork?.cancel()
+                }
+                if !suppressTapAfterDrag,
+                   hypot(value.translation.width, value.translation.height) >= 8 {
                     suppressTapAfterDrag = true
                     suppressClearGeneration += 1
                 }
-                switcherDragging = true
-                switcherDragY = value.translation.height
-                switcherWork?.cancel()
             }
             .onEnded { value in
-                switcherY = clampedY(switcherY + value.translation.height,
-                                      screenHeight: screenHeight)
-                switcherDragY = 0
-                switcherDragging = false
+                switcherDragStarted = false
+                let dragged = hypot(value.translation.width,
+                                    value.translation.height) >= 8
+                if dragged {
+                    // 松手带速度惯性滑行后吸附：以 predictedEndTranslation
+                    // （含松手速度）为落点、clamp 到合法范围，可打断
+                    // spring 平滑收尾；@GestureState 同事务归零，offset
+                    // 从当前跟手位置连续动画到落点，不跳变。位置只在
+                    // 此处写一次 @AppStorage 持久化。
+                    let target = clampedY(
+                        switcherY + value.predictedEndTranslation.height,
+                        screenHeight: screenHeight)
+                    withAnimation(.interactiveSpring(response: 0.38,
+                                                     dampingFraction: 0.86)) {
+                        switcherY = target
+                    }
+                }
+                // 位移不足 8pt 视为轻点：不改位置，临时量归零无跳变，
+                // Button 点击照常展开/启动。
                 // 展开面板拖完重新排 3 秒收起，不被旧定时器立刻收掉；
                 // 把手拖动不展开、不排收起。
                 if rescheduleCollapse { scheduleSwitcherCollapse() }
@@ -598,7 +645,11 @@ struct SideSwitcherView: View {
     /// compositingGroup 整层合成，避免拖动残影。
     var body: some View {
         GeometryReader { geo in
-            let liveY = clampedY(switcherY + switcherDragY, screenHeight: geo.size.height)
+            // offset = 已提交位置 + 临时拖动量，越界橡皮筋阻尼；
+            // 拖动中只有这一 transform 变化，玻璃层 compositingGroup
+            // 预合成后整体位移，不逐帧重算模糊/重建内容。
+            let liveY = rubberBandedY(switcherY + switcherDragY,
+                                      screenHeight: geo.size.height)
             HStack {
                 Spacer()
                 if switcherExpanded {
@@ -669,11 +720,8 @@ struct SideSwitcherView: View {
                                             rescheduleCollapse: true)
                     )
                     .offset(y: liveY)
-                    // 拖动禁用动画：offset 跟手直达，不被隐式动画拖出残影
-                    .animation(nil, value: switcherDragY)
-                    .transaction { transaction in
-                        if switcherDragging { transaction.animation = nil }
-                    }
+                    // 拖动无动画由手势 updating 的 transaction 保证；
+                    // 松手 spring 只动画已提交位置，可打断。
                     // 只从右侧滑入，不叠 opacity（半透明过渡是残影来源之一）
                     .transition(.identity)
                 } else {
@@ -705,7 +753,6 @@ struct SideSwitcherView: View {
                     // 把手跟随面板偏移：拖到哪收起把手就在哪，展开不跳位
                     .compositingGroup()
                     .offset(y: liveY)
-                    .animation(nil, value: switcherDragY)
                     .transition(.identity)
                 }
             }
@@ -715,8 +762,7 @@ struct SideSwitcherView: View {
             switcherWork?.cancel()
             switcherWork = nil
             switcherExpanded = false
-            switcherDragY = 0
-            switcherDragging = false
+            switcherDragStarted = false
             suppressTapAfterDrag = false
         }
     }
