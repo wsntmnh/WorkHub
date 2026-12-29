@@ -111,10 +111,11 @@ struct WorkHubRootView: View {
     /// 绕一侧竖直铰链 rotation3D（Y 轴+透视）折叠翻走，新软件
     /// 从另一侧铰链折叠状态展开翻正，两屏像折叠屏两半同时
     /// 开合；折叠面带渐变变暗/白色毛玻璃感与铰链阴影，角度
-    /// 上限 78° 不翻到背面、不镜像。foldFrom/foldTo 为两屏 id，
+    /// 上限 70° 不翻到背面、不镜像。foldFrom/foldTo 为两屏 id，
     /// foldDirection +1 = 目标顺序在后（旧屏铰链在左、向左
     /// 翻走，新屏铰链在右、从右侧展开），-1 反之；foldPhase
-    /// 0→1 驱动角度/位移/明暗合成变换，约 0.65 秒。模块只
+    /// 0→1 只驱动角度/位移/缩放/遮罩透明度等合成变换
+    /// （transform-only，不带亮度/饱和度滤镜），约 0.52 秒。模块只
     /// 做变换不重建，常驻与登录态不变。
     @State private var foldFrom: Int? = nil
     @State private var foldTo: Int? = nil
@@ -170,15 +171,16 @@ struct WorkHubRootView: View {
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         .overlay { foldShade(for: 0) }
-                        .brightness(foldBrightness(for: 0))
-                        .saturation(foldSaturation(for: 0))
+                        // 预合成：整层先合成一张再做折叠变换，
+                        // 动画只动变换矩阵，网页层不逐帧重绘
+                        .compositingGroup()
                         .scaleEffect(x: foldScaleX(for: 0),
                                      y: foldScaleY(for: 0),
                                      anchor: foldAnchor(for: 0))
                         .rotation3DEffect(.degrees(foldAngle(for: 0)),
                                           axis: (x: 0, y: 1, z: 0),
                                           anchor: foldAnchor(for: 0),
-                                          perspective: 0.45)
+                                          perspective: 0.38)
                         .opacity(foldOpacity(for: 0))
                         .offset(x: foldOffset(for: 0))
                         .zIndex(foldZIndex(for: 0))
@@ -188,15 +190,16 @@ struct WorkHubRootView: View {
                 if model.visited.contains(1) {
                     ScannerRootView(topInset: model.topInset)
                         .overlay { foldShade(for: 1) }
-                        .brightness(foldBrightness(for: 1))
-                        .saturation(foldSaturation(for: 1))
+                        // 预合成：整层先合成一张再做折叠变换，
+                        // 动画只动变换矩阵，网页层不逐帧重绘
+                        .compositingGroup()
                         .scaleEffect(x: foldScaleX(for: 1),
                                      y: foldScaleY(for: 1),
                                      anchor: foldAnchor(for: 1))
                         .rotation3DEffect(.degrees(foldAngle(for: 1)),
                                           axis: (x: 0, y: 1, z: 0),
                                           anchor: foldAnchor(for: 1),
-                                          perspective: 0.45)
+                                          perspective: 0.38)
                         .opacity(foldOpacity(for: 1))
                         .offset(x: foldOffset(for: 1))
                         .zIndex(foldZIndex(for: 1))
@@ -208,15 +211,16 @@ struct WorkHubRootView: View {
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
                         .overlay { foldShade(for: 2) }
-                        .brightness(foldBrightness(for: 2))
-                        .saturation(foldSaturation(for: 2))
+                        // 预合成：整层先合成一张再做折叠变换，
+                        // 动画只动变换矩阵，网页层不逐帧重绘
+                        .compositingGroup()
                         .scaleEffect(x: foldScaleX(for: 2),
                                      y: foldScaleY(for: 2),
                                      anchor: foldAnchor(for: 2))
                         .rotation3DEffect(.degrees(foldAngle(for: 2)),
                                           axis: (x: 0, y: 1, z: 0),
                                           anchor: foldAnchor(for: 2),
-                                          perspective: 0.45)
+                                          perspective: 0.38)
                         .opacity(foldOpacity(for: 2))
                         .offset(x: foldOffset(for: 2))
                         .zIndex(foldZIndex(for: 2))
@@ -228,15 +232,16 @@ struct WorkHubRootView: View {
                         .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
                         .overlay { foldShade(for: 3) }
-                        .brightness(foldBrightness(for: 3))
-                        .saturation(foldSaturation(for: 3))
+                        // 预合成：整层先合成一张再做折叠变换，
+                        // 动画只动变换矩阵，网页层不逐帧重绘
+                        .compositingGroup()
                         .scaleEffect(x: foldScaleX(for: 3),
                                      y: foldScaleY(for: 3),
                                      anchor: foldAnchor(for: 3))
                         .rotation3DEffect(.degrees(foldAngle(for: 3)),
                                           axis: (x: 0, y: 1, z: 0),
                                           anchor: foldAnchor(for: 3),
-                                          perspective: 0.45)
+                                          perspective: 0.38)
                         .opacity(foldOpacity(for: 3))
                         .offset(x: foldOffset(for: 3))
                         .zIndex(foldZIndex(for: 3))
@@ -349,12 +354,13 @@ struct WorkHubRootView: View {
         return .center
     }
 
-    /// 折叠角度（Y 轴）：旧屏 0→78° 绕铰链折叠翻走，新屏
-    /// 78°→0 从折叠状态展开翻正；两屏符号相反，像折叠屏
-    /// 两半相对开合。上限 78° 不越过 90°，不露背面、不镜像。
+    /// 折叠角度（Y 轴）：旧屏 0→70° 绕铰链折叠翻走，新屏
+    /// 70°→0 从折叠状态展开翻正；两屏符号相反，像折叠屏
+    /// 两半相对开合。上限 70°（旧版 78°+透视 0.45 形变过
+    /// 猛、采样面积大）不越过 90°，不露背面、不镜像。
     private func foldAngle(for id: Int) -> Double {
-        if id == foldFrom { return Double(-foldDirection * 78 * foldPhase) }
-        if id == foldTo { return Double(foldDirection * 78 * (1 - foldPhase)) }
+        if id == foldFrom { return Double(-foldDirection * 70 * foldPhase) }
+        if id == foldTo { return Double(foldDirection * 70 * (1 - foldPhase)) }
         return 0
     }
 
@@ -365,20 +371,6 @@ struct WorkHubRootView: View {
         if id == foldFrom { return -foldDirection * width * 0.07 * foldPhase }
         if id == foldTo { return foldDirection * width * 0.07 * (1 - foldPhase) }
         return 0
-    }
-
-    /// 折叠面明暗：折起的面变暗、展开的面恢复，模拟折叠屏
-    /// 两半受光不同；同时略降饱和，毛玻璃式的雾感。
-    private func foldBrightness(for id: Int) -> Double {
-        if id == foldFrom { return Double(-0.32 * foldPhase) }
-        if id == foldTo { return Double(-0.32 * (1 - foldPhase)) }
-        return 0
-    }
-
-    private func foldSaturation(for id: Int) -> Double {
-        if id == foldFrom { return Double(1 - 0.25 * foldPhase) }
-        if id == foldTo { return Double(1 - 0.25 * (1 - foldPhase)) }
-        return 1
     }
 
     /// 折叠压缩/拉伸：横向随折叠略收、纵向略缩，强化透视
@@ -411,10 +403,13 @@ struct WorkHubRootView: View {
     }
 
     /// 折叠面渐变遮罩（随表面一起折叠）：自由边一侧渐暗 +
-    /// 铰链侧一道白色毛玻璃高光，模拟折叠面受光与铰链阴影；
-    /// 不对 WKWebView 做实时 blur（每帧重算模糊必卡），用
-    /// 渐变+变暗+降饱和做出毛玻璃/变暗拉伸感。非参与层无
-    /// 遮罩，不给常驻层加常驻合成层；遮罩不拦截点按。
+    /// 铰链侧一道白色高光，模拟折叠面受光与铰链阴影。
+    /// 渐变本身静态（固定色标、只栅格化一次），动画只改
+    /// 遮罩整体 opacity——旧版把 foldPhase 写进渐变颜色
+    /// 透明度，渐变色标不可插值、起始帧就跳到全暗，且与
+    /// 整层 brightness/saturation 滤镜叠加，每帧对含
+    /// WKWebView 的全屏层做滤镜离屏渲染，是卡顿主因。
+    /// 非参与层无遮罩；遮罩不拦截点按。
     @ViewBuilder
     private func foldShade(for id: Int) -> some View {
         if id == foldFrom || id == foldTo {
@@ -426,12 +421,13 @@ struct WorkHubRootView: View {
             let darkEnd: UnitPoint = darkStart == .leading ? .trailing : .leading
             ZStack {
                 LinearGradient(colors: [.clear,
-                                        Color.black.opacity(Double(0.38 * amount))],
+                                        Color.black.opacity(0.38)],
                                startPoint: darkStart, endPoint: darkEnd)
-                LinearGradient(colors: [Color.white.opacity(Double(0.16 * amount)),
+                LinearGradient(colors: [Color.white.opacity(0.16),
                                         .clear],
                                startPoint: darkStart, endPoint: darkEnd)
             }
+            .opacity(Double(amount))
             .allowsHitTesting(false)
         }
     }
@@ -439,7 +435,7 @@ struct WorkHubRootView: View {
     /// 右侧快捷按钮切换软件：Foldy 折叠分屏过渡——旧软件绕
     /// 竖直铰链折叠翻走、新软件从另一侧折叠展开翻正，方向按
     /// 目标在主页顺序中的位置（目标在后：旧屏向左翻、新屏
-    /// 从右侧展开；目标在前反之），约 0.65 秒。只动画合成
+    /// 从右侧展开；目标在前反之），约 0.52 秒。只动画合成
     /// 变换，模块常驻、登录态不变；主页放大进入/右滑回主页/
     /// 快捷条拖动防误触均不走此动画、不受影响。折叠中重复
     /// 切换、左边缘右滑、各层点按均屏蔽（isSwitching），
@@ -468,11 +464,16 @@ struct WorkHubRootView: View {
             foldPhase = 0
         }
         model.open(target)
-        DispatchQueue.main.async {
-            withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.65)) {
+        // 等两帧再启动：新模块首次挂载（WKWebView 建层/首帧
+        // 栅格）与起始折叠位先真实提交一帧再动，旧版
+        // DispatchQueue.main.async 同一轮 runloop 就开动画，
+        // 首帧挂载+栅格与动画抢同一帧，起步必掉帧。
+        FoldFrameWaiter.wait(frames: 2) {
+            guard foldGeneration == generation else { return }
+            withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.52)) {
                 foldPhase = 1
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.72) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.58) {
                 guard foldGeneration == generation else { return }
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) {
@@ -990,6 +991,38 @@ struct SideSwitcherView: View {
             switcherDragStarted = false
             suppressTapAfterDrag = false
         }
+    }
+}
+
+/// 等 N 个显示帧再回调（CADisplayLink 一次性）：折叠动画
+/// 启动前让起始帧/新模块首帧先提交栅格，避免首帧掉帧。
+/// 回调在主线程；等待期间状态由 generation 守卫作废。
+final class FoldFrameWaiter: NSObject {
+    private var link: CADisplayLink?
+    private var remaining: Int
+    private let completion: () -> Void
+    private static var active: [FoldFrameWaiter] = []
+
+    private init(frames: Int, completion: @escaping () -> Void) {
+        remaining = max(frames, 1)
+        self.completion = completion
+    }
+
+    static func wait(frames: Int, completion: @escaping () -> Void) {
+        let waiter = FoldFrameWaiter(frames: frames, completion: completion)
+        active.append(waiter)
+        let link = CADisplayLink(target: waiter, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        waiter.link = link
+    }
+
+    @objc private func tick() {
+        remaining -= 1
+        guard remaining <= 0 else { return }
+        link?.invalidate()
+        link = nil
+        Self.active.removeAll { $0 === self }
+        completion()
     }
 }
 
