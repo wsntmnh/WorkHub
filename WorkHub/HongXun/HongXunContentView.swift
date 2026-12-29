@@ -334,8 +334,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     /// 扫码回填：真实编辑 insertText + uni 组件 detail 事件（与点框
     /// 自动填 fillInto 同逻辑），成功才登记 window 级去重供 tap 脚本共享；
     /// 「确认」只点填入后新出现的可见确认（填入前已有集合排除），
-    /// 连扫以 window.__vwmsFillToken 递增作废旧轮询。只点确认，
-    /// 不点提交/保存。鸿讯填全部车架号。
+    /// 连扫以 window.__vwmsFillToken 递增作废旧轮询。填入后自动
+    /// 点同行「搜索」一次（无按钮的搜索/查询框发 Enter），再等
+    /// 新确认；不点提交/保存。鸿讯填全部车架号。
     private func performFillScannedValue(_ value: String) {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let json = String(data: data, encoding: .utf8) else {
@@ -592,6 +593,63 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               try { el.dispatchEvent(ev); } catch(e) {}
             });
           }
+          // 同行「搜索」按钮（截图形态：搜索框右侧红字搜索）：
+          // 只认文字恰为搜索、与输入框同行（中心线接近）、在框
+          // 右侧不远处的最小可见元素；不点提交/保存/查询等其它按钮。
+          function findSearchButton(){
+            var tr = target.getBoundingClientRect();
+            if (!tr || tr.width <= 0 || tr.height <= 0) return null;
+            var tcy = (tr.top + tr.bottom) / 2;
+            var els = target.ownerDocument.querySelectorAll(
+              'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
+            var best = null, bestArea = 0;
+            for (var i = 0; i < els.length; i++) {
+              var el = els[i];
+              if (el === target || el.disabled) continue;
+              if (normText(el.innerText || el.textContent || el.value || '') !== '搜索') continue;
+              var r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || r.width > 160 || r.height > 90) continue;
+              if (Math.abs((r.top + r.bottom) / 2 - tcy) > Math.max(26, tr.height * 0.7)) continue;
+              if (r.left < tr.right - 8 || r.left - tr.right > 200) continue;
+              var st = el.ownerDocument.defaultView.getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+              var area = r.width * r.height;
+              if (!best || area < bestArea) { best = el; bestArea = area; }
+            }
+            return best;
+          }
+          // 无搜索按钮时，只对搜索/查询形态的框发一次 Enter 确认
+          // （uni confirm），操作页普通 VIN 框不发，免重复提交。
+          function isSearchLikeBox(){
+            if ((target.type || '').toLowerCase() === 'search') return true;
+            var t = hintText(target);
+            if (/搜索|查询/.test(t)) return true;
+            var cur = target.parentElement;
+            for (var depth = 0; depth < 4 && cur; depth++) {
+              if (/搜索|查询/.test(hintText(cur))) return true;
+              var phEl = cur.querySelector ? cur.querySelector(
+                '.uni-input-placeholder, [class*="placeholder"]') : null;
+              var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+              if (/搜索|查询/.test(phText)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function dispatchEnterOnce(){
+            ['keydown','keyup'].forEach(function(type){
+              var ev = null;
+              try {
+                ev = new win.KeyboardEvent(type, {bubbles:true, cancelable:true,
+                  key:'Enter', code:'Enter', keyCode:13, which:13});
+              } catch(e) { ev = null; }
+              if (!ev) { ev = target.ownerDocument.createEvent('Event'); ev.initEvent(type, true, true); }
+              try { target.dispatchEvent(ev); } catch(e) {}
+            });
+            if (target.parentElement) {
+              try { target.parentElement.dispatchEvent(
+                new win.CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(e) {}
+            }
+          }
           // 真实编辑插入（同 fillInto）：uni-app/Vue 表单模型靠浏览器
           // 编辑事件更新，直接改 value 只改显示、模型为空，保存转圈。
           var win = target.ownerDocument.defaultView || window;
@@ -669,12 +727,39 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           try { if (__oldIM === null) target.removeAttribute('inputmode'); else target.setAttribute('inputmode', __oldIM); } catch(e) {}
           target.removeAttribute('data-vwms-target');
           if (!filled) return 'fillfailed';
+          // 填入后自动搜索一次（鸿讯搜索框右侧「搜索」）：等模型
+          // 更新一拍再点同行搜索按钮；无按钮且为搜索/查询框才发
+          // Enter。去重：同框同 VIN 2.5 秒内只搜一次，连扫新 token
+          // 作废旧轮询。点搜索后继续等新确认（搜索结果弹窗）。
+          var searched = false;
+          if (!(window.__vwmsLastSearchEl === target
+                && window.__vwmsLastSearchVin === v
+                && Date.now() - (window.__vwmsLastSearchAt || 0) < 2500)) {
+            await sleep(150);
+            if (window.__vwmsFillToken !== myFillToken) return 'superseded';
+            if (location.href === startHref && normVal(target.value || target.textContent) === normVal(v)) {
+              var sBtn = findSearchButton();
+              if (sBtn) {
+                window.__vwmsLastSearchAt = Date.now();
+                window.__vwmsLastSearchVin = v;
+                window.__vwmsLastSearchEl = target;
+                tapEl(sBtn);
+                searched = true;
+              } else if (isSearchLikeBox()) {
+                window.__vwmsLastSearchAt = Date.now();
+                window.__vwmsLastSearchVin = v;
+                window.__vwmsLastSearchEl = target;
+                dispatchEnterOnce();
+                searched = true;
+              }
+            }
+          }
           // 轮询约 3 秒等填入后新出现的「确认」，出现点一次；
           // 连扫新一轮 token 递增后旧轮询立即作废，不点新页的确认。
           var waited = 0;
           while (waited <= 3000) {
             if (window.__vwmsFillToken !== myFillToken) return 'superseded';
-            if (location.href !== startHref) return 'filled';
+            if (location.href !== startHref) return searched ? 'searched' : 'filled';
             var btn = newConfirmButton();
             if (btn) {
               if (window.__vwmsFillToken !== myFillToken) return 'superseded';
@@ -683,7 +768,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             await sleep(60);
             waited += 60;
           }
-          return 'filled';
+          return searched ? 'searched' : 'filled';
         """
         webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
             DispatchQueue.main.async {
@@ -696,7 +781,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 // 填入完成只续软抑制（挡页面自动聚焦/合成点击重开
                 // 网页慢扫码），不续硬抑制：真实点按立即放行，
                 // 不再出现扫码后约 7 秒点框无反应。
-                if code == "confirmed" || code == "filled" {
+                if code == "confirmed" || code == "filled" || code == "searched" {
                     self.vinTapSoftSuppressUntil = Date().addingTimeInterval(5)
                     self.webView.evaluateJavaScript(
                         "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000, 0);",
@@ -705,6 +790,8 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 switch code {
                 case "confirmed":
                     self.showToast("已填入 \(value) 并点确认")
+                case "searched":
+                    self.showToast("已填入 \(value) 并搜索")
                 case "filled":
                     self.showToast("已填入 \(value)")
                 case "superseded":
@@ -1174,6 +1261,71 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               && normVal(inp.value) === normVal(v)
               && Date.now() - window.__vwmsLastAutoFillAt < 3000;
           }
+          // 左点填入后同扫码回填：自动点同行「搜索」一次（无按钮
+          // 且搜索/查询框才发 Enter），同框同 VIN 2.5 秒内只搜一次，
+          // 与扫码回填共用 window 去重登记，防两路重复搜索。
+          function scheduleSearchAfterFill(inp, v){
+            if (window.__vwmsLastSearchEl === inp
+                && window.__vwmsLastSearchVin === v
+                && Date.now() - (window.__vwmsLastSearchAt || 0) < 2500) return;
+            var href0 = location.href;
+            setTimeout(function(){
+              if (location.href !== href0) return;
+              if (normVal(inp.value) !== normVal(v)) return;
+              if (window.__vwmsLastSearchEl === inp
+                  && window.__vwmsLastSearchVin === v
+                  && Date.now() - (window.__vwmsLastSearchAt || 0) < 2500) return;
+              var tr = inp.getBoundingClientRect();
+              if (!tr || tr.width <= 0 || tr.height <= 0) return;
+              var tcy = (tr.top + tr.bottom) / 2;
+              var els = document.querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
+              var best = null, bestArea = 0;
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el === inp || el.disabled) continue;
+                if (((el.innerText || el.textContent || el.value || '') + '')
+                    .replace(/\\s+/g, '') !== '搜索') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0 || r.width > 160 || r.height > 90) continue;
+                if (Math.abs((r.top + r.bottom) / 2 - tcy) > Math.max(26, tr.height * 0.7)) continue;
+                if (r.left < tr.right - 8 || r.left - tr.right > 200) continue;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                var area = r.width * r.height;
+                if (!best || area < bestArea) { best = el; bestArea = area; }
+              }
+              window.__vwmsLastSearchAt = Date.now();
+              window.__vwmsLastSearchVin = v;
+              window.__vwmsLastSearchEl = inp;
+              if (best) {
+                var br = best.getBoundingClientRect();
+                try {
+                  best.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true,
+                    clientX: br.left + br.width / 2, clientY: br.top + br.height / 2,
+                    button:0, buttons:1, view:window}));
+                } catch(err) {}
+                return;
+              }
+              var hint = vinHintText(inp);
+              if ((inp.type || '').toLowerCase() === 'search'
+                  || hint.indexOf('搜索') >= 0 || hint.indexOf('查询') >= 0) {
+                ['keydown','keyup'].forEach(function(type){
+                  var ev = null;
+                  try {
+                    ev = new KeyboardEvent(type, {bubbles:true, cancelable:true,
+                      key:'Enter', code:'Enter', keyCode:13, which:13});
+                  } catch(err) { ev = null; }
+                  if (!ev) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); }
+                  try { inp.dispatchEvent(ev); } catch(err) {}
+                });
+                if (inp.parentElement) {
+                  try { inp.parentElement.dispatchEvent(
+                    new CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(err) {}
+                }
+              }
+            }, 150);
+          }
           // 真实编辑插入；尝试成败都登记（失败同一次点按不反复
           // insertText），成功另登记去重。程序聚焦打标记，软抑制
           // focusin 拦截不误伤本次填入自己的 focus。
@@ -1211,6 +1363,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               window.__vwmsLastAutoFillEl = inp;
               window.__vwmsLastVin = v;
               window.__vwmsLastVinAt = Date.now();
+              scheduleSearchAfterFill(inp, v);
             }
             return filled;
           }
