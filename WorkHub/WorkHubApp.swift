@@ -99,7 +99,10 @@ struct WorkHubRootView: View {
     /// 另一侧翻正展开；玻璃效果卡片/快捷条用毛玻璃材质+高光边框。
     @State private var flippingId: Int? = nil
     @State private var flipAngle: Double = 0
-    @State private var enteringAngle: Double = 0
+    /// 软件层展开只用 scale/opacity 合成变换，不对含 WKWebView 的
+    /// 整层做 rotation3D（每帧重合成网页层是卡顿主因）。
+    @State private var enteringScale: CGFloat = 1
+    @State private var enteringOpacity: Double = 1
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -128,6 +131,8 @@ struct WorkHubRootView: View {
             homeView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
+                // 软件全屏盖住时主页不参与合成；右滑露出时恢复
+                .opacity(model.activeApp == nil || model.dragOffset > 0 ? 1 : 0)
                 .allowsHitTesting(model.activeApp == nil)
                 .accessibilityHidden(model.activeApp != nil)
 
@@ -167,12 +172,13 @@ struct WorkHubRootView: View {
             // 主页状态下软件层整层移出屏幕（保留各模块 @StateObject
             // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
             // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
-            .rotation3DEffect(.degrees(enteringAngle), axis: (x: 0, y: 1, z: 0), perspective: 0.55)
-            .scaleEffect(enteringAngle == 0 ? 1 : 0.96)
+            .scaleEffect(enteringScale)
+            .opacity(enteringOpacity)
             .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
             // 不缩小不淡出；滑不够回弹恢复原样。
-            .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0), radius: 12, x: -4)
+            .shadow(color: .black.opacity(model.dragOffset > 0 ? 0.25 : 0),
+                    radius: model.dragOffset > 0 ? 12 : 0, x: -4)
             .allowsHitTesting(model.activeApp != nil)
             // 常驻保证：四个模块首次进入后视图与 @StateObject 模型
             // 一直留在层级里（只改透明度/位移），主程序不退出时
@@ -256,21 +262,25 @@ struct WorkHubRootView: View {
         }
     }
 
-    /// 第三个效果：卡片翻转展开。先翻卡片到 88°（侧面），再打开
-    /// 软件层并从 -88° 翻正；右滑返回/快捷条切换不走此动画，
-    /// 常驻与登录态不变。翻转中重复点按忽略，防状态错乱。
+    /// 第三个效果：卡片翻转展开（流畅优化版）。轻量卡片绕 Y 轴
+    /// 翻转（预合成 drawingGroup，纯 transform），软件层只做
+    /// scale/opacity 展开，不对网页层做 3D 变换；总时长约
+    /// 0.42 秒。右滑返回/快捷条切换不走此动画，常驻与登录态
+    /// 不变。翻转中重复点按忽略，防状态错乱。
     private func openWithFlip(_ app: HubApp) {
         guard flippingId == nil, model.activeApp == nil else { return }
         flippingId = app.id
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeIn(duration: 0.26)) { flipAngle = 88 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.27) {
-            enteringAngle = -88
+        withAnimation(.easeIn(duration: 0.16)) { flipAngle = 76 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.17) {
+            enteringScale = 0.97
+            enteringOpacity = 0.35
             model.open(app.id)
-            flipAngle = 0
-            flippingId = nil
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-                enteringAngle = 0
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { flipAngle = 0; flippingId = nil }
+            withAnimation(.easeOut(duration: 0.25)) {
+                enteringScale = 1
+                enteringOpacity = 1
             }
         }
     }
@@ -347,7 +357,7 @@ struct WorkHubRootView: View {
                         .foregroundStyle(Color.secondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color.white.opacity(0.75), in: Capsule())
                         .overlay(Capsule().stroke(
                             LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
@@ -414,15 +424,23 @@ struct WorkHubRootView: View {
                         }
                     }
                     .padding(16)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    // 静态玻璃：半透明白+渐变高光代替实时毛玻璃模糊，
+                    // 动画每帧不再重算 backdrop blur
+                    .background(
+                        LinearGradient(colors: [.white.opacity(0.82), .white.opacity(0.55)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 20))
                     .overlay(RoundedRectangle(cornerRadius: 20).stroke(
                         LinearGradient(colors: [.white.opacity(0.95), app.color.opacity(0.35), .white.opacity(0.25)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing),
                         lineWidth: 1.2))
-                    .shadow(color: app.color.opacity(0.16), radius: 14, x: 0, y: 6)
+                    .shadow(color: app.color.opacity(0.12), radius: 6, x: 0, y: 3)
+                    // 预合成整卡为一层，翻转只做 transform
+                    .compositingGroup()
+                    .drawingGroup(opaque: false)
                     .rotation3DEffect(.degrees(flippingId == app.id ? flipAngle : 0),
-                                      axis: (x: 0, y: 1, z: 0), perspective: 0.55)
-                    .scaleEffect(flippingId == app.id ? 1.03 : 1)
+                                      axis: (x: 0, y: 1, z: 0), perspective: 0.35)
+                    .scaleEffect(flippingId == app.id ? 1.02 : 1)
                 }
             }
             .padding(.horizontal, 20)
@@ -442,10 +460,13 @@ struct WorkHubRootView: View {
                                         Color(red: 0.96, green: 0.94, blue: 1.0),
                                         Color.white],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                Circle().fill(Color.teal.opacity(0.20)).frame(width: 260, height: 260)
-                    .blur(radius: 60).offset(x: -130, y: -260)
-                Circle().fill(Color.indigo.opacity(0.18)).frame(width: 300, height: 300)
-                    .blur(radius: 70).offset(x: 150, y: 240)
+                // 光晕用静态径向渐变代替大半径 blur，零实时模糊
+                Circle().fill(RadialGradient(colors: [Color.teal.opacity(0.20), .clear],
+                                             center: .center, startRadius: 0, endRadius: 190))
+                    .frame(width: 380, height: 380).offset(x: -130, y: -260)
+                Circle().fill(RadialGradient(colors: [Color.indigo.opacity(0.18), .clear],
+                                             center: .center, startRadius: 0, endRadius: 210))
+                    .frame(width: 420, height: 420).offset(x: 150, y: 240)
             }
         )
         .preferredColorScheme(.light)
@@ -574,7 +595,7 @@ struct SideSwitcherView: View {
                     }
                     .padding(.vertical, 14)
                     .frame(width: 76)
-                    .background(.ultraThinMaterial,
+                    .background(Color.white.opacity(0.88),
                                 in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22))
                     .overlay(UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22).stroke(
                         LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.2)],
@@ -615,7 +636,7 @@ struct SideSwitcherView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(Color.blue)
                             .frame(width: 18, height: 64)
-                            .background(.ultraThinMaterial,
+                            .background(Color.white.opacity(0.88),
                                         in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
                             .overlay(UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9).stroke(
                                 Color.white.opacity(0.8), lineWidth: 1))
