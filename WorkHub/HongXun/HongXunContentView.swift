@@ -3061,6 +3061,8 @@ struct HongXunContentView: View {
     @State private var showingAccount = false
     @State private var showingRecords = false
     @State private var confirmingClearRecords = false
+    /// 检测提示开关在主页设置里，读同一键实时生效（模块常驻不重建）。
+    @AppStorage("hongxun.diag.enabled") private var diagEnabled = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -3098,7 +3100,7 @@ struct HongXunContentView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if model.diagEnabled {
+            if diagEnabled {
             Text(model.vinTapDiag)
                 .font(.caption2)
                 .foregroundStyle(.white)
@@ -3236,7 +3238,6 @@ struct HongXunContentView: View {
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
-                    Toggle("鸿讯检测提示", isOn: $model.diagEnabled)
                 } footer: {
                     Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填全部车架号并自动点确认；扫码取消后下一次点框可手动输入。")
                 }
