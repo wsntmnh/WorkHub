@@ -264,8 +264,9 @@ struct WorkHubRootView: View {
     }
 
     /// 打开软件效果：点主页卡片后软件界面由小变大展开——中心
-    /// 放大（scale 0.85→1）+ 淡入（opacity 0→1），约 0.38 秒，
-    /// 替代原卡片翻转；只做 scale/opacity 合成变换，不对网页层
+    /// 放大（scale 0.70→1）+ 淡入（opacity 0→1），弹簧约
+    /// 0.65 秒平滑展开（旧版 0.85 起、0.38 秒太快看不出由
+    /// 小变大）；只做 scale/opacity 合成变换，不对网页层
     /// 做 3D 变换，玻璃效果保留。右滑返回/快捷条切换不走此
     /// 动画，常驻与登录态不变。展开中重复点按忽略，防状态错乱。
     private func openWithZoom(_ app: HubApp) {
@@ -276,16 +277,16 @@ struct WorkHubRootView: View {
         // 下一帧才启动放大淡入，保证起始帧真实渲染不被合并掉
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) {
-            enteringScale = 0.85
+            enteringScale = 0.70
             enteringOpacity = 0
         }
         model.open(app.id)
         DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.38)) {
+            withAnimation(.spring(response: 0.65, dampingFraction: 0.84)) {
                 enteringScale = 1
                 enteringOpacity = 1
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                 isOpening = false
             }
         }
