@@ -905,11 +905,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               if (sel) { tapEl(sel); clicked['选择'] = true; acted = true;
                 if (isNoPlan) return 'confirmed'; }
             }
-            if (isTransfer && !acted && clicked['选择'] && !clicked['开始驳运']) {
+            // 驳运页：选择已点、或无选择弹窗（等约0.9秒）时，
+            // 卡片完整 VIN 比对相同才点开始驳运；不一致绝不点。
+            if (isTransfer && !acted && vinBlocked !== 'mismatch' && (clicked['选择'] || waited > 900) && !clicked['开始驳运']) {
               var start = newNamedButton(['开始驳运'], preExistingConfirms, preConfirmSigs, true);
               if (start) { tapEl(start); clicked['开始驳运'] = true; acted = true; }
             }
-            if (!acted && !clicked['确认'] && !clicked['选择']) {
+            if (!acted && vinBlocked !== 'mismatch' && !clicked['确认'] && !clicked['选择']) {
               var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, true);
               if (btn) { tapEl(btn); clicked['确认'] = true; acted = true;
                 // 无计划移位点完确认立即停，不再轮询等后续按钮（含开始驳运）。
