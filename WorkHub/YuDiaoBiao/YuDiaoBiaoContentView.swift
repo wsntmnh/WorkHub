@@ -584,18 +584,30 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     }
 
     private var isModuleActive = false
+    /// 本次切入时刻：切入后 0.7 秒内轮询先跳过，让切换
+    /// 动画独占主线程（登录检测晚一轮无影响）。
+    private var moduleActivatedAt = Date.distantPast
     @objc private func hubTabChanged(_ note: Notification) {
-        isModuleActive = (note.userInfo?["index"] as? Int) == 2
+        let active = (note.userInfo?["index"] as? Int) == 2
+        // 同状态重复通知不重复重绘（旧版每次通知都同步
+        // layout + resize，叠在切换首帧上卡一下）
+        guard active != isModuleActive else { return }
+        isModuleActive = active
         guard isModuleActive else { return }
+        moduleActivatedAt = Date()
         refreshAppearance()
     }
 
     /// 再进入时强制浅色并触发重绘，不 reload 页面。
     func refreshAppearance() {
-        webView.overrideUserInterfaceStyle = .light
-        webView.setNeedsLayout()
+        // 同值不重复赋值、不主动标脏布局：旧版 setNeedsLayout
+        // 后立刻 layoutIfNeeded 是在切换首帧同步跑一遍
+        // WebView 布局；尺寸没变时只需处理已有待布局，
+        // 真正的重绘靠下面的 resize 事件。
+        if webView.overrideUserInterfaceStyle != .light {
+            webView.overrideUserInterfaceStyle = .light
+        }
         webView.layoutIfNeeded()
-        webView.scrollView.setNeedsLayout()
         webView.scrollView.layoutIfNeeded()
         webView.evaluateJavaScript(
             "try{document.documentElement.style.colorScheme='light';" +
@@ -726,8 +738,12 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     /// 3. 手机版登录页提示卡同理，离开该页自动收起并重置关闭状态。
     private func checkLoginState() {
         guard isModuleActive else { return }
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
+        // 切入动画期间轮询让路（见 moduleActivatedAt）
+        guard Date().timeIntervalSince(moduleActivatedAt) > 0.7 else { return }
+        // @Published 同值赋值照样失效重算 body：每秒轮询
+        // 只写真正变化的值，不再每秒白重算一次界面
+        if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
+        if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
         let urlString = webView.url?.absoluteString ?? ""
         let mobileLogin = urlString.contains("login-mobile.html")
         if mobileLogin {
@@ -769,7 +785,8 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                     // 自动消失，关闭标记重置，下次登录还能再提示。
                     if self.showWeChatTip { self.showWeChatTip = false }
                     self.tipDismissed = false
-                    self.qrSaveMessage = nil
+                    // 同值不重复写 @Published（每秒轮询都会走到这）
+                    if self.qrSaveMessage != nil { self.qrSaveMessage = nil }
                 }
             }
         }
@@ -1078,7 +1095,11 @@ struct YuDiaoBiaoSettingsView: View {
     }
 }
 
-struct YuDiaoBiaoContentView: View {
+/// Equatable 恒等：无外部参数，根视图状态变化不连带重算
+/// 本模块 body（内部 @StateObject/@State 变化仍照常更新）；
+/// 常驻结构与登录态不变。
+struct YuDiaoBiaoContentView: View, Equatable {
+    static func == (lhs: YuDiaoBiaoContentView, rhs: YuDiaoBiaoContentView) -> Bool { true }
     @StateObject private var model = YuDiaoBiaoWebViewModel()
     @State private var showDiagnose = false
     @State private var diagnoseText = ""
