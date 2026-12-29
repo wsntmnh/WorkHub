@@ -1306,7 +1306,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 var el = els[i];
                 if (el.disabled) continue;
                 if (((el.innerText || el.textContent || el.value || '') + '')
-                    .replace(/\s+/g, '') !== '确认') continue;
+                    .replace(/\\s+/g, '') !== '确认') continue;
                 var r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) continue;
                 var st = window.getComputedStyle(el);
@@ -1334,7 +1334,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                   if (preSigs.indexOf(confirmSigTap(now[i])) >= 0) continue;
                   var node = now[i], related = false, bad = false;
                   for (var up = 0; up < 6 && node; up++) {
-                    var t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, '');
+                    var t = ((node.innerText || node.textContent || '') + '').replace(/\\s+/g, '');
                     if (t.length <= 300 && /失败|错误|异常|过期|删除|不存在|无权限/.test(t)) { bad = true; break; }
                     if (t.indexOf(v) >= 0) { related = true; break; }
                     if (t.length <= 300 && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0)) { related = true; break; }
@@ -1376,7 +1376,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 var el = els[i];
                 if (el === inp || el.disabled) continue;
                 var txt = ((el.innerText || el.textContent || el.value || '') + '')
-                  .replace(/\s+/g, '');
+                  .replace(/\\s+/g, '');
                 if (txt !== '搜索' && txt !== '查询') continue;
                 var r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0 || r.width > 200 || r.height > 90) continue;
