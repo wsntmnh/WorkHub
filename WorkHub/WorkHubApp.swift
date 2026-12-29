@@ -95,6 +95,11 @@ struct WorkHubRootView: View {
     @State private var showingHomeSettings = false
     @AppStorage("vwms.diag.enabled") private var vwmsDiagEnabled = false
     @AppStorage("hongxun.diag.enabled") private var hongxunDiagEnabled = false
+    /// 卡片翻转展开：点主页卡片先绕 Y 轴翻到侧面，软件层再从
+    /// 另一侧翻正展开；玻璃效果卡片/快捷条用毛玻璃材质+高光边框。
+    @State private var flippingId: Int? = nil
+    @State private var flipAngle: Double = 0
+    @State private var enteringAngle: Double = 0
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -162,6 +167,8 @@ struct WorkHubRootView: View {
             // 主页状态下软件层整层移出屏幕（保留各模块 @StateObject
             // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
             // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
+            .rotation3DEffect(.degrees(enteringAngle), axis: (x: 0, y: 1, z: 0), perspective: 0.55)
+            .scaleEffect(enteringAngle == 0 ? 1 : 0.96)
             .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
             // 不缩小不淡出；滑不够回弹恢复原样。
@@ -249,6 +256,25 @@ struct WorkHubRootView: View {
         }
     }
 
+    /// 第三个效果：卡片翻转展开。先翻卡片到 88°（侧面），再打开
+    /// 软件层并从 -88° 翻正；右滑返回/快捷条切换不走此动画，
+    /// 常驻与登录态不变。翻转中重复点按忽略，防状态错乱。
+    private func openWithFlip(_ app: HubApp) {
+        guard flippingId == nil, model.activeApp == nil else { return }
+        flippingId = app.id
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeIn(duration: 0.26)) { flipAngle = 88 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.27) {
+            enteringAngle = -88
+            model.open(app.id)
+            flipAngle = 0
+            flippingId = nil
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                enteringAngle = 0
+            }
+        }
+    }
+
     private var orderedApps: [HubApp] {
         let ids = homeOrder.split(separator: ",").compactMap { Int($0) }
         let valid = ids.filter { id in apps.contains { $0.id == id } }
@@ -321,8 +347,11 @@ struct WorkHubRootView: View {
                         .foregroundStyle(Color.secondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color(red: 0.95, green: 0.96, blue: 0.97),
-                                    in: Capsule())
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(
+                            LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.25)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 Spacer()
@@ -333,13 +362,17 @@ struct WorkHubRootView: View {
             VStack(spacing: 16) {
                 ForEach(Array(orderedApps.enumerated()), id: \.element.id) { index, app in
                     HStack(spacing: 16) {
-                        Button { model.open(app.id) } label: {
+                        Button { openWithFlip(app) } label: {
                         HStack(spacing: 16) {
                         Image(systemName: app.icon)
                             .font(.system(size: 28, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 54, height: 54)
                             .background(app.color.gradient, in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(
+                                LinearGradient(colors: [.white.opacity(0.85), .white.opacity(0.15)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 1))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(app.title)
                                 .font(.system(size: 20, weight: .semibold))
@@ -381,7 +414,15 @@ struct WorkHubRootView: View {
                         }
                     }
                     .padding(16)
-                    .background(Color(red: 0.95, green: 0.96, blue: 0.97), in: RoundedRectangle(cornerRadius: 20))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(
+                        LinearGradient(colors: [.white.opacity(0.95), app.color.opacity(0.35), .white.opacity(0.25)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1.2))
+                    .shadow(color: app.color.opacity(0.16), radius: 14, x: 0, y: 6)
+                    .rotation3DEffect(.degrees(flippingId == app.id ? flipAngle : 0),
+                                      axis: (x: 0, y: 1, z: 0), perspective: 0.55)
+                    .scaleEffect(flippingId == app.id ? 1.03 : 1)
                 }
             }
             .padding(.horizontal, 20)
@@ -395,7 +436,18 @@ struct WorkHubRootView: View {
                 .padding(.bottom, 28)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.white)
+        .background(
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.92, green: 0.96, blue: 1.0),
+                                        Color(red: 0.96, green: 0.94, blue: 1.0),
+                                        Color.white],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Circle().fill(Color.teal.opacity(0.20)).frame(width: 260, height: 260)
+                    .blur(radius: 60).offset(x: -130, y: -260)
+                Circle().fill(Color.indigo.opacity(0.18)).frame(width: 300, height: 300)
+                    .blur(radius: 70).offset(x: 150, y: 240)
+            }
+        )
         .preferredColorScheme(.light)
         .sheet(isPresented: $showingHomeSettings) {
             homeSettingsSheet
@@ -522,7 +574,12 @@ struct SideSwitcherView: View {
                     }
                     .padding(.vertical, 14)
                     .frame(width: 76)
-                    .background(Color.clear)
+                    .background(.ultraThinMaterial,
+                                in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22))
+                    .overlay(UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22).stroke(
+                        LinearGradient(colors: [.white.opacity(0.9), .white.opacity(0.2)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1))
                     // 整层先合成再位移，拖动时不逐个子视图重绘出残影
                     .drawingGroup()
                     .simultaneousGesture(
@@ -556,10 +613,12 @@ struct SideSwitcherView: View {
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.blue)
                             .frame(width: 18, height: 64)
-                            .background(Color.blue.gradient,
+                            .background(.ultraThinMaterial,
                                         in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9))
+                            .overlay(UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: 9).stroke(
+                                Color.white.opacity(0.8), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     // 把手跟随面板偏移：拖到哪收起把手就在哪，展开不跳位
