@@ -390,7 +390,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         offlineTransferWatchTask?.cancel()
         offlineTransferWatchTask = nil
         guard offlineScanToTransferEnabled else {
-            performFillScannedValue(value, scanToken: scanToken, offlineBaseline: nil)
+            performFillScannedValue(value, fullValue: trimmed, scanToken: scanToken, offlineBaseline: nil)
             return
         }
         // 填入前先记下扫描页已有的成功信息签名。之后只有签名变化
@@ -402,7 +402,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         ]
         func tryFlow(_ index: Int) {
             guard index < flows.count else {
-                performFillScannedValue(value, scanToken: scanToken,
+                performFillScannedValue(value, fullValue: trimmed, scanToken: scanToken,
                                         offlineBaseline: nil)
                 return
             }
@@ -412,13 +412,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 guard let self, self.offlineScanToken == scanToken else { return }
                 if snapshot?["title"] == flow.scan, snapshot?["hasVin"] == "1" {
                     let baseline = snapshot?["signature"] ?? ""
-                    self.startOfflineTransferWatch(value: value,
+                    self.startOfflineTransferWatch(value: value, fullValue: trimmed,
                                                    scanToken: scanToken,
                                                    baseline: baseline,
                                                    scanTitle: flow.scan,
                                                    parent: flow.parent,
                                                    transferTitle: flow.transfer)
-                    self.performFillScannedValue(value, scanToken: scanToken,
+                    self.performFillScannedValue(value, fullValue: trimmed, scanToken: scanToken,
                                                  offlineBaseline: baseline)
                 } else {
                     tryFlow(index + 1)
@@ -460,7 +460,18 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var inputs = document.querySelectorAll('input, textarea');
           for (var i = 0; i < inputs.length; i++) {
             var ph = (inputs[i].getAttribute('placeholder') || '').toUpperCase();
-            if (ph.indexOf('VIN') >= 0 && visible(inputs[i])) { hasVin = true; break; }
+            if (!visible(inputs[i])) continue;
+            if (ph.indexOf('VIN') >= 0 || ph.indexOf('RFID') >= 0) { hasVin = true; break; }
+            // RFID识别码框 placeholder 只是「请扫描」，靠同行标签认。
+            var cur = inputs[i].parentElement;
+            for (var up = 0; up < 4 && cur; up++) {
+              var rr = cur.getBoundingClientRect();
+              var rt = norm(cur.innerText || cur.textContent || '');
+              if (rr.height > 0 && rr.height <= 80 && rt.length <= 60
+                  && rt.indexOf('RFID识别码') >= 0) { hasVin = true; break; }
+              cur = cur.parentElement;
+            }
+            if (hasVin) break;
           }
           var title = '';
           var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
@@ -562,7 +573,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 后成功信息仍在（页面不重渲染时靠填入时间兜底——旧信息在
     /// 填入成功前/宽限期内绝不触发，填入失败监听会被取消）。
     /// 等填入/点确认流程结束后再跳，避免确认轮询误点驳运页按钮。
-    private func startOfflineTransferWatch(value: String, scanToken: Int,
+    private func startOfflineTransferWatch(value: String, fullValue: String, scanToken: Int,
                                            baseline: String,
                                            scanTitle: String = "下线扫描",
                                            parent: String = "下线管理",
@@ -624,7 +635,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 self.quickNavigate(parent: parent, child: transferTitle, viaParent: true) { [weak self] _ in
                     // 不只看快捷回调：路由跳转若整页刷新，回调可能失败，
                     // 填入前还会再确认当前确实是下线驳运页。
-                    self?.fillOfflineTransferAfterNavigation(value: value,
+                    self?.fillOfflineTransferAfterNavigation(value: value, fullValue: fullValue,
                                                              scanToken: scanToken,
                                                              transferTitle: transferTitle)
                 }
@@ -637,7 +648,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 触发 input/change/Enter/blur 并自动点「确认」一次（复用扫码
     /// 填入逻辑，只点确认，不点提交/保存）。其它必填项不乱填，
     /// 填完停下并 toast 提示。开关关/新扫码后不再填。
-    private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int,
+    private func fillOfflineTransferAfterNavigation(value: String, fullValue: String, scanToken: Int,
                                                     transferTitle: String = "下线驳运") {
         Task { @MainActor [weak self] in
             for _ in 0..<160 {
@@ -652,7 +663,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 if snapshot?["title"] == transferTitle,
                    snapshot?["hasVin"] == "1" {
                     self.performFillScannedValue(
-                        value, scanToken: scanToken, offlineBaseline: nil,
+                        value, fullValue: fullValue, scanToken: scanToken, offlineBaseline: nil,
                         toastLabel: "已自动填入\(transferTitle)", onComplete: nil)
                     return
                 }
@@ -666,11 +677,11 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func performFillScannedValue(_ value: String, scanToken: Int,
+    private func performFillScannedValue(_ value: String, fullValue: String? = nil, scanToken: Int,
                                          offlineBaseline: String?,
                                          toastLabel: String = "已填入",
                                          onComplete: ((Bool) -> Void)? = nil) {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+        guard let data = try? JSONSerialization.data(withJSONObject: [value, fullValue ?? value]),
               let json = String(data: data, encoding: .utf8) else {
             if offlineBaseline != nil, offlineScanToken == scanToken {
                 offlineTransferWatchTask?.cancel()
@@ -681,6 +692,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         }
         let js = """
           var v = \(json)[0];
+          var fullV = \(json)[1] || v;
           // 连扫作废旧轮询：每次填入递增 window 级 token，旧一轮
           // 确认轮询发现 token 变了立即退出，不误点新一轮的确认。
           window.__vwmsFillToken = (window.__vwmsFillToken || 0) + 1;
@@ -733,27 +745,106 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             }
             return false;
           }
+          // RFID 统一（Ws 2026-12-29）：所有上汽页面有「传统识别/
+          // RFID识别」tab 或 RFID识别码框的，先切 RFID识别 tab，
+          // 车架号填 RFID识别码框（完整 VIN，识别码按整码匹配），
+          // 不填下面 VIN 框；找不到 RFID 框报 nofield 不乱填。
+          // 无 RFID 的页面保持原规则：VIN 框填后 6 位。
+          function rfidRowText(el){
+            // 输入框外层包裹层文字常为空（placeholder 不算 innerText），
+            // 不能在第一层就返回，要继续向上找到带标签的那一行。
+            var cur = el.parentElement;
+            for (var up = 0; up < 5 && cur; up++) {
+              var r = cur.getBoundingClientRect();
+              var t = normText(cur.innerText || cur.textContent || '');
+              if (r.height > 0 && r.height <= 180 && t.length <= 120
+                  && t.indexOf('RFID识别码') >= 0) return t;
+              cur = cur.parentElement;
+            }
+            return '';
+          }
+          function isRfidInput(el){
+            if (!usable(el) || isNonVinBox(el)) return false;
+            var ph = (el.getAttribute('placeholder') || '').toUpperCase();
+            if (ph.indexOf('RFID') >= 0) return true;
+            if (ph.indexOf('VIN') >= 0) return false;
+            return rfidRowText(el).indexOf('RFID识别码') >= 0;
+          }
+          function findRfidInput(){
+            for (var d = 0; d < allDocs.length; d++) {
+              var list = allDocs[d].querySelectorAll('input, textarea');
+              for (var i = 0; i < list.length; i++) {
+                if (isRfidInput(list[i])) return list[i];
+              }
+            }
+            return null;
+          }
+          function tabElement(name){
+            var best = null, bestArea = 0;
+            var els = document.querySelectorAll('div, span, a, button, li');
+            for (var i = 0; i < els.length; i++) {
+              if (normText(els[i].innerText || els[i].textContent || '') !== name) continue;
+              var r = els[i].getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || r.height > 80) continue;
+              var st = getComputedStyle(els[i]);
+              if (st.display === 'none' || st.visibility === 'hidden') continue;
+              var area = r.width * r.height;
+              if (!best || area < bestArea) { best = els[i]; bestArea = area; }
+            }
+            return best;
+          }
+          function tabSelected(el, other){
+            var cur = el;
+            for (var up = 0; up < 5 && cur; up++) {
+              var cls = ((cur.className || '') + '').toLowerCase();
+              if (/(^|[\\s_-])(active|selected|current|checked)([\\s_-]|$)/.test(cls)) return true;
+              if (cur.getAttribute && cur.getAttribute('aria-selected') === 'true') return true;
+              cur = cur.parentElement;
+            }
+            // 无 active 类时看颜色：选中 tab 文字明显更深（截图黑 vs 灰）。
+            function darkness(e){
+              var m = /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/.exec(getComputedStyle(e).color || '');
+              return m ? (+m[1] + +m[2] + +m[3]) : 999;
+            }
+            return other && darkness(el) < darkness(other) - 60;
+          }
           var target = null;
-          // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
-          for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
-            var vinList = allDocs[d0].querySelectorAll('input, textarea');
-            for (var vi = 0; vi < vinList.length; vi++) {
-              var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
-              if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
+          var hasRfidMode = !!(tabElement('RFID识别') || findRfidInput());
+          if (hasRfidMode) {
+            for (var attempt = 0; attempt < 14 && !target; attempt++) {
+              target = findRfidInput();
+              if (target) break;
+              var rfidTab = tabElement('RFID识别');
+              var tradTab = tabElement('传统识别');
+              if (rfidTab && tradTab && !tabSelected(rfidTab, tradTab)) tapEl(rfidTab);
+              await sleep(100);
+            }
+            if (!target) return 'nofield';
+          } else {
+            // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
+            for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
+              var vinList = allDocs[d0].querySelectorAll('input, textarea');
+              for (var vi = 0; vi < vinList.length; vi++) {
+                var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
+                if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
+              }
+            }
+            for (var d = 0; d < allDocs.length && !target && !isNoPlan; d++) {
+              var marked = allDocs[d].querySelector('[data-vwms-target]');
+              if (usable(marked) && !isNonVinBox(marked)) target = marked;
+            }
+            if (!target) {
+              for (var d2 = 0; d2 < allDocs.length && !target && !isNoPlan; d2++) {
+                var a = allDocs[d2].activeElement;
+                if (usable(a) && !isNonVinBox(a)) target = a;
+              }
             }
           }
-          for (var d = 0; d < allDocs.length && !target && !isNoPlan; d++) {
-            var marked = allDocs[d].querySelector('[data-vwms-target]');
-            if (usable(marked) && !isNonVinBox(marked)) target = marked;
-          }
-          if (!target) {
-            for (var d2 = 0; d2 < allDocs.length && !target && !isNoPlan; d2++) {
-              var a = allDocs[d2].activeElement;
-              if (usable(a) && !isNonVinBox(a)) target = a;
-            }
-          }
-          // 多框不猜第一个（同步鸿讯）：找不到 VIN/标记/聚焦框就报 nofield。
+          // 多框不猜第一个（同步鸿讯）：找不到目标框就报 nofield。
           if (!target) return 'nofield';
+          var targetIsRfid = hasRfidMode && isRfidInput(target);
+          var fillValue = targetIsRfid ? fullV : v;
+          var resultSuffix = targetIsRfid ? '-rfid' : '';
           function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
           function normText(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
           function namedButtons(names){
@@ -797,7 +888,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 for (var up = 0; up < 6 && node; up++) {
                   var t = normText(node.innerText || node.textContent || '');
                   if (t.length <= 300 && /失败|错误|异常|过期|删除|不存在|无权限/.test(t)) { matched = false; break; }
-                  if (t.indexOf(v) >= 0) { matched = true; break; }
+                  if (t.indexOf(v) >= 0 || t.indexOf(fullV) >= 0) { matched = true; break; }
                   if (t.length <= 300 && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0)) { matched = true; break; }
                   node = node.parentElement;
                 }
@@ -840,17 +931,17 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var __oldIM = target.getAttribute('inputmode'); target.setAttribute('inputmode','none');
           target.focus();
           var curVal = target.isContentEditable ? (target.textContent || '') : (target.value || '');
-          var alreadySame = curVal.replace(/\\s+/g,'').toUpperCase() === v.replace(/\\s+/g,'').toUpperCase();
+          var alreadySame = curVal.replace(/\\s+/g,'').toUpperCase() === fillValue.replace(/\\s+/g,'').toUpperCase();
           if (!alreadySame) {
             if (target.isContentEditable) {
-              target.textContent = v;
+              target.textContent = fillValue;
             } else {
               var proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
               var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-              if (setter && setter.set) { setter.set.call(target, v); } else { target.value = v; }
+              if (setter && setter.set) { setter.set.call(target, fillValue); } else { target.value = fillValue; }
             }
             // 单 input 事件（同安卓方案）：change/Enter/blur 多处提交会重复。
-            try { target.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: v})); }
+            try { target.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: fillValue})); }
             catch(e) { target.dispatchEvent(new Event('input', {bubbles: true})); }
           }
           target.blur();
@@ -865,14 +956,14 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var waited = 0, lastActionAt = 0;
           while (waited <= 6000) {
             if (window.__vwmsFillToken !== fillToken) return 'superseded';
-            if (location.href !== startHref) return (clicked['确认'] || clicked['选择'] || clicked['开始驳运']) ? 'confirmed' : 'filled';
+            if (location.href !== startHref) return ((clicked['确认'] || clicked['选择'] || clicked['开始驳运']) ? 'confirmed' : 'filled') + resultSuffix;
             var acted = false;
             // 无计划移位：弹窗「选择」须匹配本次后6位才点，点一次立即停，
             // 不再点「开始驳运」/「确认」，避免二次提交。
             if (!isQueryPage && !clicked['选择']) {
               var sel = newNamedButton(['选择'], preExistingConfirms, preConfirmSigs, true);
               if (sel) { tapEl(sel); clicked['选择'] = true; acted = true;
-                if (isNoPlan) return 'confirmed'; }
+                if (isNoPlan) return 'confirmed' + resultSuffix; }
             }
             if (isTransfer && !acted && clicked['选择'] && !clicked['开始驳运']) {
               var start = newNamedButton(['开始驳运'], preExistingConfirms, preConfirmSigs, true);
@@ -882,9 +973,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, true);
               if (btn) { tapEl(btn); clicked['确认'] = true; acted = true;
                 // 无计划移位点完确认立即停，不再轮询等后续按钮（含开始驳运）。
-                if (isNoPlan) return 'confirmed'; }
+                if (isNoPlan) return 'confirmed' + resultSuffix; }
             }
-            if (clicked['开始驳运']) return 'confirmed';
+            if (clicked['开始驳运']) return 'confirmed' + resultSuffix;
             if (acted) { lastActionAt = waited; }
             if (waited - lastActionAt > 1200 && (clicked['确认'] || clicked['选择'])) break;
             if (!clicked['确认'] && !clicked['选择'] && waited > 3000) break;
@@ -892,7 +983,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             waited += 60;
           }
           if (window.__vwmsFillToken !== fillToken) return 'superseded';
-          return (clicked['确认'] || clicked['选择']) ? 'confirmed' : 'filled';
+          return ((clicked['确认'] || clicked['选择']) ? 'confirmed' : 'filled') + resultSuffix;
         """
         webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
             DispatchQueue.main.async {
@@ -907,7 +998,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 }
                 // 填入完成后续抑制窗口：页面响应后自动聚焦 VIN 框
                 // （准备下一辆）不重开扫码，真实点按不受影响。
-                if code == "confirmed" || code == "filled" {
+                if code.hasPrefix("confirmed") || code.hasPrefix("filled") {
                     // 真实点按尽快放行：原生抑制只挡扫码页关闭动画
                     // 期间的延迟点按，0.8 秒足够，不叠加长窗口。
                     self.vinTapSuppressUntil = Date().addingTimeInterval(0.8)
@@ -919,19 +1010,19 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 case "superseded":
                     // 同一扫码内被后一次填入（如进驳运页填入）作废，静默。
                     break
-                case "confirmed":
+                case "confirmed", "confirmed-rfid":
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
                         self.offlineFillSucceededAt = Date()
                     }
-                    self.showToast("\(toastLabel) \(value) 并点确认")
+                    self.showToast("\(toastLabel) \(code.hasSuffix("-rfid") ? (fullValue ?? value) : value) 并点确认")
                     onComplete?(true)
-                case "filled":
+                case "filled", "filled-rfid":
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
                         self.offlineFillSucceededAt = Date()
                     }
-                    self.showToast("\(toastLabel) \(value)")
+                    self.showToast("\(toastLabel) \(code.hasSuffix("-rfid") ? (fullValue ?? value) : value)")
                     onComplete?(true)
                 default:
                     if offlineBaseline != nil,
@@ -1476,7 +1567,19 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
             if (el.disabled || el.readOnly) return false;
             var ph = (el.getAttribute('placeholder') || '').toUpperCase();
-            return ph.indexOf('VIN') >= 0;
+            if (ph.indexOf('VIN') >= 0 || ph.indexOf('RFID') >= 0) return true;
+            // RFID识别码框 placeholder 只是「请扫描」，靠同行标签认，
+            // 点它同样开原生扫码，扫完填回 RFID 框（完整 VIN）。
+            var cur = el.parentElement;
+            for (var up = 0; up < 4 && cur; up++) {
+              var r = cur.getBoundingClientRect();
+              var t = ((cur.innerText || cur.textContent || '') + '')
+                .replace(/[\\s\\u00a0\\u3000]+/g, '');
+              if (r.height > 0 && r.height <= 80 && t.length <= 60
+                  && t.indexOf('RFID识别码') >= 0) return true;
+              cur = cur.parentElement;
+            }
+            return false;
           }
           // 事件委托挂 document（capture）：不绑单个元素，
           // SPA 重渲染换掉输入框也不失效。只认 VIN 输入框本身
@@ -1805,7 +1908,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         var list = document.querySelectorAll('input, textarea');
         for (var i = 0; i < list.length; i++) {
           var ph = (list[i].getAttribute('placeholder') || '').toUpperCase();
-          if (ph.indexOf('VIN') >= 0 && visible(list[i])) return true;
+          if ((ph.indexOf('VIN') >= 0 || ph.indexOf('RFID') >= 0) && visible(list[i])) return true;
         }
         return false;
       }
@@ -1846,8 +1949,54 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         }
         return best;
       }
+      // RFID 统一（Ws 2026-12-29）：进任何有「传统识别/RFID识别」
+      // tab 的上汽页面，自动切到 RFID识别（已选中不点；每页只自动
+      // 切一次，用户手动切回传统不反复抢，扫码填入时还会再确保）。
+      var rfidEntryKey = '';
+      function rfidTabElement(name){
+        var best = null, bestArea = 0;
+        var els = document.querySelectorAll('div, span, a, button, li');
+        for (var i = 0; i < els.length; i++) {
+          if (norm(els[i].innerText || els[i].textContent || '') !== name) continue;
+          var r = els[i].getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.height > 80) continue;
+          if (!visible(els[i])) continue;
+          var area = r.width * r.height;
+          if (!best || area < bestArea) { best = els[i]; bestArea = area; }
+        }
+        return best;
+      }
+      function rfidTabSelected(el, other){
+        var cur = el;
+        for (var up = 0; up < 5 && cur; up++) {
+          var cls = ((cur.className || '') + '').toLowerCase();
+          if (/(^|[\\s_-])(active|selected|current|checked)([\\s_-]|$)/.test(cls)) return true;
+          if (cur.getAttribute && cur.getAttribute('aria-selected') === 'true') return true;
+          cur = cur.parentElement;
+        }
+        function darkness(e){
+          var m = /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/.exec(getComputedStyle(e).color || '');
+          return m ? (+m[1] + +m[2] + +m[3]) : 999;
+        }
+        return other && darkness(el) < darkness(other) - 60;
+      }
+      function ensureRfidTab(){
+        var rfid = rfidTabElement('RFID识别');
+        var trad = rfidTabElement('传统识别');
+        if (!rfid || !trad) { rfidEntryKey = ''; return; }
+        if (rfidTabSelected(rfid, trad)) { rfidEntryKey = location.href; return; }
+        if (rfidEntryKey === location.href) return;
+        rfidEntryKey = location.href;
+        var r = rfid.getBoundingClientRect();
+        try {
+          rfid.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true,
+            clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+            button: 0, view: window}));
+        } catch(e) { try { rfid.click(); } catch(err) {} }
+      }
       var lastSent = '';
       function check(){
+        ensureRfidTab();
         var title = detectTitle();
         if (!title) { lastSent = ''; return; }
         var key = title + '|' + location.href;
