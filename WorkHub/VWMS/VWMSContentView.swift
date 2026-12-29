@@ -3102,6 +3102,8 @@ struct VWMSContentView: View {
     @State private var showingQuick = false
     @State private var showingRecords = false
     @State private var confirmingClearRecords = false
+    /// 检测提示开关在主页设置里，读同一键实时生效（模块常驻不重建）。
+    @AppStorage("vwms.diag.enabled") private var diagEnabled = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3134,7 +3136,7 @@ struct VWMSContentView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if model.diagEnabled {
+            if diagEnabled {
                 Text(model.vinTapDiag)
                     .font(.caption2)
                     .foregroundStyle(.white)
@@ -3326,7 +3328,6 @@ struct VWMSContentView: View {
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
                     Toggle("扫描后自动进驳运", isOn: $model.offlineScanToTransferEnabled)
-                    Toggle("上汽检测提示", isOn: $model.diagEnabled)
                 } footer: {
                     Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运并填入后 6 位、自动点确认。")
                 }
