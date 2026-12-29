@@ -512,6 +512,12 @@ struct SideSwitcherView: View {
     @AppStorage("workhub.switcher.y") private var switcherY: Double = 0
     @State private var switcherDragY: Double = 0
     @State private var switcherDragging = false
+    /// 拖动防误触锁存：拖动达到 8pt 即置位，拦截松手时随即到达的
+    /// Button 点击（展开/扫码/切换软件）；松手后 0.3 秒自动解除，
+    /// 正常轻点（位移不足 8pt）不置位、照常启动。
+    @State private var suppressTapAfterDrag = false
+    /// 锁存清除代次：新拖动开始后旧的延迟清除作废，不误清新锁存。
+    @State private var suppressClearGeneration = 0
 
     /// 面板估算高度：每项图标 46 + 标签约 14 + 间距，上下内边距 14。
     /// 上汽/鸿讯多一个扫码项。钳制拖动范围时按它算，保证面板不拖出屏外。
@@ -538,13 +544,56 @@ struct SideSwitcherView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
+    /// 本次点击是否来自拖动松手：是则吞掉并解除锁存（锁存至多吞一次
+    /// 点击，手势被系统取消时也不会把后续正常轻点永久堵死）。
+    private func tapWasDrag() -> Bool {
+        guard suppressTapAfterDrag else { return false }
+        suppressTapAfterDrag = false
+        return true
+    }
+
+    /// 快捷条上下拖动（把手与展开面板共用）：与 Button 同时识别，
+    /// 面板跟手移动使手指始终落在按钮内，单靠 Button 自身不会因
+    /// 拖动取消，松手仍会触发启动/展开——故拖动达到 8pt 锁存
+    /// suppressTapAfterDrag，由各按钮动作先行拦截；位移不足 8pt
+    /// 的正常轻点不进此手势（minimumDistance 8），照常启动。
+    private func switcherDragGesture(screenHeight: Double,
+                                     rescheduleCollapse: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                if hypot(value.translation.width, value.translation.height) >= 8 {
+                    suppressTapAfterDrag = true
+                    suppressClearGeneration += 1
+                }
+                switcherDragging = true
+                switcherDragY = value.translation.height
+                switcherWork?.cancel()
+            }
+            .onEnded { value in
+                switcherY = clampedY(switcherY + value.translation.height,
+                                      screenHeight: screenHeight)
+                switcherDragY = 0
+                switcherDragging = false
+                // 展开面板拖完重新排 3 秒收起，不被旧定时器立刻收掉；
+                // 把手拖动不展开、不排收起。
+                if rescheduleCollapse { scheduleSwitcherCollapse() }
+                // 松手后短暂保留锁存，拦截随即到达的 Button 点击
+                // （与 onEnded 先后不定）；之后自动解除。
+                let generation = suppressClearGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    if suppressClearGeneration == generation {
+                        suppressTapAfterDrag = false
+                    }
+                }
+            }
+    }
+
     /// 右侧隐藏切换条：收起时只露小把手，点开显示扫码（上汽/鸿讯）+ 另外
     /// 三个软件图标，3 秒无操作自动收起，点图标直接切换（常驻不刷新）。
     /// 把手与面板共用同一纵向偏移，展开/收起不跳位；拖动时禁用动画 +
     /// compositingGroup 整层合成，避免拖动残影。
     var body: some View {
         GeometryReader { geo in
-            let baseY = clampedY(switcherY, screenHeight: geo.size.height)
             let liveY = clampedY(switcherY + switcherDragY, screenHeight: geo.size.height)
             HStack {
                 Spacer()
@@ -552,6 +601,8 @@ struct SideSwitcherView: View {
                     VStack(spacing: 14) {
                         if active == 0 || active == 3 {
                             Button {
+                                // 拖动松手不启动扫码
+                                guard !tapWasDrag() else { return }
                                 switcherExpanded = false
                                 switcherWork?.cancel()
                                 NotificationCenter.default.post(
@@ -573,6 +624,8 @@ struct SideSwitcherView: View {
                         }
                         ForEach(apps.filter { $0.id != active }) { app in
                             Button {
+                                // 拖动松手不切换软件
+                                guard !tapWasDrag() else { return }
                                 switcherExpanded = false
                                 switcherWork?.cancel()
                                 model.open(app.id)
@@ -608,20 +661,8 @@ struct SideSwitcherView: View {
                     // （默认不透明栅格化会把圆角外填成黑底）
                     .compositingGroup()
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 8)
-                            .onChanged { value in
-                                switcherDragging = true
-                                switcherDragY = value.translation.height
-                                switcherWork?.cancel()
-                            }
-                            .onEnded { value in
-                                switcherY = clampedY(switcherY + value.translation.height,
-                                                     screenHeight: geo.size.height)
-                                switcherDragY = 0
-                                switcherDragging = false
-                                // 拖完重新排 3 秒收起，不会拖完立刻被旧定时器收掉
-                                scheduleSwitcherCollapse()
-                            }
+                        switcherDragGesture(screenHeight: geo.size.height,
+                                            rescheduleCollapse: true)
                     )
                     .offset(y: liveY)
                     // 拖动禁用动画：offset 跟手直达，不被隐式动画拖出残影
@@ -633,6 +674,8 @@ struct SideSwitcherView: View {
                     .transition(.identity)
                 } else {
                     Button {
+                        // 拖动把手松手不展开，正常轻点才展开
+                        guard !tapWasDrag() else { return }
                         withAnimation(.easeOut(duration: 0.22)) { switcherExpanded = true }
                         scheduleSwitcherCollapse()
                     } label: {
@@ -649,9 +692,15 @@ struct SideSwitcherView: View {
                                 Color.white.opacity(0.8), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
+                    // 把手也可上下拖动改位置（与展开面板同一偏移、同一
+                    // 防误触锁存）；此前把手无拖动手势，拖它只会误展开
+                    .simultaneousGesture(
+                        switcherDragGesture(screenHeight: geo.size.height,
+                                            rescheduleCollapse: false)
+                    )
                     // 把手跟随面板偏移：拖到哪收起把手就在哪，展开不跳位
                     .compositingGroup()
-                    .offset(y: baseY)
+                    .offset(y: liveY)
                     .animation(nil, value: switcherDragY)
                     .transition(.identity)
                 }
@@ -664,6 +713,7 @@ struct SideSwitcherView: View {
             switcherExpanded = false
             switcherDragY = 0
             switcherDragging = false
+            suppressTapAfterDrag = false
         }
     }
 }
