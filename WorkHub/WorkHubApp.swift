@@ -95,12 +95,12 @@ struct WorkHubRootView: View {
     @State private var showingHomeSettings = false
     @AppStorage("vwms.diag.enabled") private var vwmsDiagEnabled = false
     @AppStorage("hongxun.diag.enabled") private var hongxunDiagEnabled = false
-    /// 卡片翻转展开：点主页卡片先绕 Y 轴翻到侧面，软件层再从
-    /// 另一侧翻正展开；玻璃效果卡片/快捷条用毛玻璃材质+高光边框。
-    @State private var flippingId: Int? = nil
-    @State private var flipAngle: Double = 0
-    /// 软件层展开只用 scale/opacity 合成变换，不对含 WKWebView 的
-    /// 整层做 rotation3D（每帧重合成网页层是卡顿主因）。
+    /// 打开软件展开动画进行中：期间主页保持露出作淡入背景、快捷条
+    /// 暂不出现、重复点按忽略；动画结束复位。
+    @State private var isOpening = false
+    /// 软件层由小变大展开只用 scale/opacity 合成变换（中心放大+
+    /// 淡入），不对含 WKWebView 的整层做 rotation3D/翻转（每帧
+    /// 重合成网页层是卡顿主因）；玻璃效果卡片/快捷条不变。
     @State private var enteringScale: CGFloat = 1
     @State private var enteringOpacity: Double = 1
 
@@ -131,8 +131,9 @@ struct WorkHubRootView: View {
             homeView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
-                // 软件全屏盖住时主页不参与合成；右滑露出时恢复
-                .opacity(model.activeApp == nil || model.dragOffset > 0 ? 1 : 0)
+                // 软件全屏盖住时主页不参与合成；右滑露出、打开展开
+                // 动画淡入期间恢复作背景
+                .opacity(model.activeApp == nil || model.dragOffset > 0 || isOpening ? 1 : 0)
                 .allowsHitTesting(model.activeApp == nil)
                 .accessibilityHidden(model.activeApp != nil)
 
@@ -172,7 +173,7 @@ struct WorkHubRootView: View {
             // 主页状态下软件层整层移出屏幕（保留各模块 @StateObject
             // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
             // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
-            .scaleEffect(enteringScale)
+            .scaleEffect(enteringScale, anchor: .center)
             .opacity(enteringOpacity)
             .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
@@ -184,7 +185,7 @@ struct WorkHubRootView: View {
             // 一直留在层级里（只改透明度/位移），主程序不退出时
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
 
-            if let active = model.activeApp, model.dragOffset == 0 {
+            if let active = model.activeApp, model.dragOffset == 0, !isOpening {
                 SideSwitcherView(active: active, apps: apps, model: model)
                     .zIndex(9)
             }
@@ -262,25 +263,30 @@ struct WorkHubRootView: View {
         }
     }
 
-    /// 第三个效果：卡片翻转展开（流畅优化版）。轻量卡片绕 Y 轴
-    /// 翻转（预合成 drawingGroup，纯 transform），软件层只做
-    /// scale/opacity 展开，不对网页层做 3D 变换；总时长约
-    /// 0.42 秒。右滑返回/快捷条切换不走此动画，常驻与登录态
-    /// 不变。翻转中重复点按忽略，防状态错乱。
-    private func openWithFlip(_ app: HubApp) {
-        guard flippingId == nil, model.activeApp == nil else { return }
-        flippingId = app.id
+    /// 打开软件效果：点主页卡片后软件界面由小变大展开——中心
+    /// 放大（scale 0.85→1）+ 淡入（opacity 0→1），约 0.38 秒，
+    /// 替代原卡片翻转；只做 scale/opacity 合成变换，不对网页层
+    /// 做 3D 变换，玻璃效果保留。右滑返回/快捷条切换不走此
+    /// 动画，常驻与登录态不变。展开中重复点按忽略，防状态错乱。
+    private func openWithZoom(_ app: HubApp) {
+        guard !isOpening, model.activeApp == nil else { return }
+        isOpening = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeIn(duration: 0.16)) { flipAngle = 76 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.17) {
-            enteringScale = 0.97
-            enteringOpacity = 0.35
-            model.open(app.id)
-            var t = Transaction(); t.disablesAnimations = true
-            withTransaction(t) { flipAngle = 0; flippingId = nil }
-            withAnimation(.easeOut(duration: 0.25)) {
+        // 先无动画把软件层置为小而透明的起始状态再切入，
+        // 下一帧才启动放大淡入，保证起始帧真实渲染不被合并掉
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) {
+            enteringScale = 0.85
+            enteringOpacity = 0
+        }
+        model.open(app.id)
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.38)) {
                 enteringScale = 1
                 enteringOpacity = 1
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                isOpening = false
             }
         }
     }
@@ -372,7 +378,7 @@ struct WorkHubRootView: View {
             VStack(spacing: 16) {
                 ForEach(Array(orderedApps.enumerated()), id: \.element.id) { index, app in
                     HStack(spacing: 16) {
-                        Button { openWithFlip(app) } label: {
+                        Button { openWithZoom(app) } label: {
                         HStack(spacing: 16) {
                         Image(systemName: app.icon)
                             .font(.system(size: 28, weight: .semibold))
@@ -435,12 +441,10 @@ struct WorkHubRootView: View {
                                        startPoint: .topLeading, endPoint: .bottomTrailing),
                         lineWidth: 1.2))
                     .shadow(color: app.color.opacity(0.12), radius: 6, x: 0, y: 3)
-                    // 预合成整卡为一层，翻转只做 transform
+                    // 预合成整卡为一层（静态玻璃渐变+高光边框保留），
+                    // 打开动画只变换软件层，卡片本身不再翻转
                     .compositingGroup()
                     .drawingGroup(opaque: false)
-                    .rotation3DEffect(.degrees(flippingId == app.id ? flipAngle : 0),
-                                      axis: (x: 0, y: 1, z: 0), perspective: 0.35)
-                    .scaleEffect(flippingId == app.id ? 1.02 : 1)
                 }
             }
             .padding(.horizontal, 20)
