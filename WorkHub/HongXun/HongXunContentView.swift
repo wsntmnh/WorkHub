@@ -2632,7 +2632,7 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
         torchButton.addTarget(self, action: #selector(torchTapped), for: .touchUpInside)
         view.addSubview(torchButton)
 
-        hintLabel.text = "对准车架号条码/二维码/VIN文字，点画面可对焦"
+        hintLabel.isHidden = true
         hintLabel.textColor = .white
         hintLabel.font = .systemFont(ofSize: 15, weight: .medium)
         hintLabel.textAlignment = .center
@@ -2691,6 +2691,7 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
 
     private func showDenied() {
         hintLabel.text = "相机权限未打开：设置 → 鸿讯物流 → 相机"
+        hintLabel.isHidden = false
     }
 
     private func configureSession() {
@@ -2701,7 +2702,7 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
             guard let device,
                   let input = try? AVCaptureDeviceInput(device: device),
                   self.session.canAddInput(input) else {
-                DispatchQueue.main.async { self.hintLabel.text = "相机打开失败，返回重试" }
+                DispatchQueue.main.async { self.hintLabel.text = "相机打开失败，返回重试"; self.hintLabel.isHidden = false }
                 return
             }
             self.device = device
