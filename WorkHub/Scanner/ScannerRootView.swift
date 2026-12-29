@@ -66,8 +66,16 @@ final class ScannerModuleGate {
 }
 
 /// 根视图：先显示启动页，淡出后交给主界面
-struct ScannerRootView: View {
+struct ScannerRootView: View, Equatable {
     var topInset: CGFloat = 54
+    /// 是否为当前模块：非激活时停扫描线 TimelineView，
+    /// 不再以 30fps 在后台重算扫码界面（切换动画时与
+    /// 卡片合成抢主线程）。只比这两个外部参数。
+    var isActive: Bool = true
+
+    static func == (lhs: ScannerRootView, rhs: ScannerRootView) -> Bool {
+        lhs.topInset == rhs.topInset && lhs.isActive == rhs.isActive
+    }
     /// 启动页停留时长
     private let splashHold: Double = 1.15
     /// 淡出时长
@@ -77,7 +85,7 @@ struct ScannerRootView: View {
 
     var body: some View {
         ZStack {
-            ScannerContentView(topInset: topInset)
+            ScannerContentView(topInset: topInset, isActive: isActive)
 
             if showSplash {
                 LaunchSplashView()
