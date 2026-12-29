@@ -115,10 +115,10 @@ struct WorkHubRootView: View {
     /// 同步旋转 90°——旧面 0→-90° 转走、新面 90°→0 转正
     /// （方向相反时符号互换），位移按 sin/cos 精确拼住共享棱，
     /// 中途两面在屏幕中央拼棱、总宽超出屏幕不露缝。cubePhase
-    /// 0→1 只驱动 rotation3D/offset/遮罩 opacity 合成变换
-    /// （transform-only，无亮度/饱和度滤镜、无阴影），每层先
-    /// compositingGroup 预合成一张再变换，网页层不逐帧重绘，
-    /// 约 0.55 秒。模块只做变换不重建，常驻与登录态不变；
+    /// 0→1 经 Animatable 修饰器逐帧驱动 rotation3D/offset/
+    /// 遮罩 opacity 合成变换（transform-only，无亮度/饱和度
+    /// 滤镜、无阴影），每层先 compositingGroup 预合成一张再
+    /// 变换，网页层不逐帧重绘；easeInOut 0.60 秒、透视 0.25。模块只做变换不重建，常驻与登录态不变；
     /// 主页打开由小变大 0.65 秒、玻璃卡片/快捷条、快捷条拖动
     /// 防误触/顺滑均不走此动画、不受影响。
     @State private var cubeFrom: Int? = nil
@@ -165,36 +165,22 @@ struct WorkHubRootView: View {
                     VWMSContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        // 预合成：整层先合成一张再做 Cube 变换，
-                        // 动画只动变换矩阵，网页层不逐帧重绘；
-                        // 面光遮罩在预合成之外单独一层，只动
-                        // opacity，不让网页层随遮罩重栅格
-                        .compositingGroup()
-                        .overlay { cubeShade(for: 0) }
-                        .rotation3DEffect(.degrees(cubeAngle(for: 0)),
-                                          axis: (x: 0, y: 1, z: 0),
-                                          anchor: .center,
-                                          perspective: 0.15)
-                        .opacity(cubeOpacity(for: 0))
-                        .offset(x: cubeOffset(for: 0))
+                        // Cube 面修饰器（Animatable）：整层先
+                        // compositingGroup 预合成一张，动画逐帧
+                        // 只按 phase 算 rotation/offset/遮罩
+                        // opacity 三个合成变换，网页层不重绘
+                        .modifier(cubeFace(for: 0))
                         .zIndex(cubeZIndex(for: 0))
                         .allowsHitTesting(model.activeApp == 0 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 0)
                 }
                 if model.visited.contains(1) {
                     ScannerRootView(topInset: model.topInset)
-                        // 预合成：整层先合成一张再做 Cube 变换，
-                        // 动画只动变换矩阵，网页层不逐帧重绘；
-                        // 面光遮罩在预合成之外单独一层，只动
-                        // opacity，不让网页层随遮罩重栅格
-                        .compositingGroup()
-                        .overlay { cubeShade(for: 1) }
-                        .rotation3DEffect(.degrees(cubeAngle(for: 1)),
-                                          axis: (x: 0, y: 1, z: 0),
-                                          anchor: .center,
-                                          perspective: 0.15)
-                        .opacity(cubeOpacity(for: 1))
-                        .offset(x: cubeOffset(for: 1))
+                        // Cube 面修饰器（Animatable）：整层先
+                        // compositingGroup 预合成一张，动画逐帧
+                        // 只按 phase 算 rotation/offset/遮罩
+                        // opacity 三个合成变换，网页层不重绘
+                        .modifier(cubeFace(for: 1))
                         .zIndex(cubeZIndex(for: 1))
                         .allowsHitTesting(model.activeApp == 1 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 1)
@@ -203,18 +189,11 @@ struct WorkHubRootView: View {
                     YuDiaoBiaoContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        // 预合成：整层先合成一张再做 Cube 变换，
-                        // 动画只动变换矩阵，网页层不逐帧重绘；
-                        // 面光遮罩在预合成之外单独一层，只动
-                        // opacity，不让网页层随遮罩重栅格
-                        .compositingGroup()
-                        .overlay { cubeShade(for: 2) }
-                        .rotation3DEffect(.degrees(cubeAngle(for: 2)),
-                                          axis: (x: 0, y: 1, z: 0),
-                                          anchor: .center,
-                                          perspective: 0.15)
-                        .opacity(cubeOpacity(for: 2))
-                        .offset(x: cubeOffset(for: 2))
+                        // Cube 面修饰器（Animatable）：整层先
+                        // compositingGroup 预合成一张，动画逐帧
+                        // 只按 phase 算 rotation/offset/遮罩
+                        // opacity 三个合成变换，网页层不重绘
+                        .modifier(cubeFace(for: 2))
                         .zIndex(cubeZIndex(for: 2))
                         .allowsHitTesting(model.activeApp == 2 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 2)
@@ -223,18 +202,11 @@ struct WorkHubRootView: View {
                     HongXunContentView()
                         .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
-                        // 预合成：整层先合成一张再做 Cube 变换，
-                        // 动画只动变换矩阵，网页层不逐帧重绘；
-                        // 面光遮罩在预合成之外单独一层，只动
-                        // opacity，不让网页层随遮罩重栅格
-                        .compositingGroup()
-                        .overlay { cubeShade(for: 3) }
-                        .rotation3DEffect(.degrees(cubeAngle(for: 3)),
-                                          axis: (x: 0, y: 1, z: 0),
-                                          anchor: .center,
-                                          perspective: 0.15)
-                        .opacity(cubeOpacity(for: 3))
-                        .offset(x: cubeOffset(for: 3))
+                        // Cube 面修饰器（Animatable）：整层先
+                        // compositingGroup 预合成一张，动画逐帧
+                        // 只按 phase 算 rotation/offset/遮罩
+                        // opacity 三个合成变换，网页层不重绘
+                        .modifier(cubeFace(for: 3))
                         .zIndex(cubeZIndex(for: 3))
                         .allowsHitTesting(model.activeApp == 3 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 3)
@@ -335,39 +307,17 @@ struct WorkHubRootView: View {
         }
     }
 
-    /// Cube 面转角（Y 轴，中心锚点）：旧面 0→-90° 转走、
-    /// 新面 90°→0 转正，两面同向旋转、始终相差 90°，是
-    /// 立方体相邻两面而非折叠屏两半相对开合（Foldy 旧版
-    /// 绕边缘铰链折叠，已去掉）。符号按 SwiftUI Y 轴
-    /// （正角右缘远离观众）取，使共享棱全程朝向观众凸出
-    /// 成立方体棱，而非凹折谷。cubeDirection=+1
-    /// （目标在主页顺序中靠后）新面从右侧转入，-1 反之。
-    /// 上限恰 90°：起止帧一面正对、一面侧对成零宽棱，不露
-    /// 背面、不镜像；timingCurve 无过冲，不会越过 90°。
-    private func cubeAngle(for id: Int) -> Double {
-        if id == cubeFrom { return Double(-cubeDirection * 90 * cubePhase) }
-        if id == cubeTo { return Double(cubeDirection * 90 * (1 - cubePhase)) }
-        return 0
-    }
-
-    /// Cube 面位移：按立方体几何拼共享棱——旧面中心
-    /// -dir·W/2·sinθ、新面中心 +dir·W/2·cosθ（θ=phase·90°），
-    /// 两面投影宽 W·cosθ 与 W·sinθ，共享棱在两式下同为
-    /// dir·W/2·(cosθ-sinθ)，全程严丝合缝不露缝、不重叠；
-    /// 中途总投影宽 > 屏宽，两侧自然出画。只动 offset。
-    private func cubeOffset(for id: Int) -> CGFloat {
-        let half = UIScreen.main.bounds.width / 2
-        let theta = cubePhase * .pi / 2
-        if id == cubeFrom { return -cubeDirection * half * sin(theta) }
-        if id == cubeTo { return cubeDirection * half * cos(theta) }
-        return 0
-    }
-
-    /// Cube 中旧/新两面都全不透明（不淡入淡出，避免半透明
-    /// 叠加与网页层重合成）；其余仍按 activeApp。
-    private func cubeOpacity(for id: Int) -> Double {
-        if id == cubeFrom || id == cubeTo { return 1 }
-        return model.activeApp == id ? 1 : 0
+    /// Cube 面修饰器工厂：参与转场的两面传当前 cubePhase
+    /// （Animatable 逐帧插值），非参与层 phase 恒 0、只按
+    /// activeApp 显隐，不参与动画、不逐帧重算。
+    private func cubeFace(for id: Int) -> CubeFaceModifier {
+        let role: CubeFaceModifier.Role =
+            id == cubeFrom ? .from : (id == cubeTo ? .to : .idle)
+        return CubeFaceModifier(
+            role: role,
+            direction: cubeDirection,
+            phase: role == .idle ? 0 : cubePhase,
+            idleOpacity: model.activeApp == id ? 1 : 0)
     }
 
     /// 两面拼棱互不遮挡，zIndex 只保参与层在常驻层之上。
@@ -376,32 +326,11 @@ struct WorkHubRootView: View {
         return 0
     }
 
-    /// Cube 面光遮罩：单层静态渐变（固定色标、只栅格化
-    /// 一次），共享棱一侧透明、向外侧渐暗，动画只改遮罩
-    /// 整体 opacity——旧面随转走渐暗、新面随转正渐亮，衬出
-    /// 立方体两面的受光差。无滤镜、无阴影、无高光叠层；
-    /// 非参与层无遮罩，遮罩不拦截点按。
-    @ViewBuilder
-    private func cubeShade(for id: Int) -> some View {
-        if id == cubeFrom || id == cubeTo {
-            let isFrom = id == cubeFrom
-            let amount = isFrom ? cubePhase : 1 - cubePhase
-            // 渐暗朝外侧：旧面外侧与转走方向同侧、新面外侧
-            // 与转入方向同侧
-            let darkEnd: UnitPoint = (cubeDirection > 0) == isFrom ? .leading : .trailing
-            let darkStart: UnitPoint = darkEnd == .leading ? .trailing : .leading
-            LinearGradient(colors: [.clear, Color.black.opacity(0.22)],
-                           startPoint: darkStart, endPoint: darkEnd)
-                .opacity(Double(amount))
-                .allowsHitTesting(false)
-        }
-    }
-
     /// 右侧快捷按钮切换软件：Cube 立方体转场（仿
     /// ViewIsComming 的 cube）——旧/新软件作立方体相邻两面
     /// 共享竖直棱同步旋转 90°，方向按目标在主页顺序中的
-    /// 位置（目标在后新面从右侧转入，目标在前反之），约
-    /// 0.55 秒。只动画合成变换，模块常驻、登录态不变；主页
+    /// 位置（目标在后新面从右侧转入，目标在前反之），
+    /// easeInOut 0.60 秒。只动画合成变换，模块常驻、登录态不变；主页
     /// 放大进入/右滑回主页/快捷条拖动防误触均不走此动画、
     /// 不受影响。转场中重复切换、左边缘右滑、各层点按均
     /// 屏蔽（isSwitching），结束复位，防重复切换叠加错位。
@@ -434,10 +363,15 @@ struct WorkHubRootView: View {
         // 栅格与动画抢同一帧、起步掉帧。
         CubeFrameWaiter.wait(frames: 2) {
             guard cubeGeneration == generation else { return }
-            withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.55)) {
+            // easeInOut 0.60 秒：旧曲线 (0.32,0.72,0,1) 峰值
+            // 角速度达均值 4.2 倍、25% 时间已转完 78%，是
+            // 爆发式跳变加长尾 creep，看不清也显卡；easeInOut
+            // 峰值仅 1.72 倍，60fps 下约 36 帧、峰值约
+            // 4.3°/帧，中点恰 45° 两面拼棱最明显，起止柔和。
+            withAnimation(.easeInOut(duration: 0.60)) {
                 cubePhase = 1
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.61) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) {
                 guard cubeGeneration == generation else { return }
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) {
@@ -955,6 +889,88 @@ struct SideSwitcherView: View {
             switcherDragStarted = false
             suppressTapAfterDrag = false
         }
+    }
+}
+
+/// Cube 立方体一面（Animatable 修饰器）：phase 0→1 由
+/// SwiftUI 逐帧插值，每帧按立方体几何现算转角/位移/遮罩，
+/// 而不是把起止 offset 交给系统线性插值——旧版 offset 线性
+/// 插值与转角的 cos 投影对不上，中途两面实际重叠约 0.41
+/// 个半屏宽、棱线错位跳变（sin/cos 公式只在起止帧成立）。
+/// 现算后：旧面中心 -dir·W/2·sinθ、新面中心 +dir·W/2·cosθ
+/// （θ=phase·90°），共享棱全程同为 dir·W/2·(cosθ-sinθ)，
+/// 严丝合缝不重叠不露缝；中途总投影宽 > 屏宽，两侧出画。
+/// 转角上限恰 90°、easeInOut 无过冲，起止一面正对一面侧对
+/// 成零宽棱，不露背面不镜像。符号按 SwiftUI Y 轴（正角右缘
+/// 远离观众）取，共享棱朝向观众凸出成立方体棱而非凹折谷；
+/// direction=+1（目标在主页顺序靠后）新面从右侧转入，-1 反之。
+/// 性能：content 先 compositingGroup 预合成一张（常驻结构
+/// 不变，不因转场增删修饰器而重建 WKWebView/丢登录态），
+/// 面光遮罩在预合成之外单层静态渐变（固定色标只栅格一次，
+/// 动画只改其 opacity，旧面渐暗新面渐亮衬受光差，最大
+/// 0.30），每帧只动 rotation3D/offset/opacity 三个合成
+/// 变换，content 本身不重算、网页层不逐帧重绘，无滤镜/
+/// 阴影/缩放形变，目标 60fps。透视 0.25（旧 0.15 太扁、
+/// 立方体深度不明显；再大则边缘拉伸采样面积涨）。
+private struct CubeFaceModifier: ViewModifier, Animatable {
+    enum Role { case idle, from, to }
+
+    var role: Role
+    var direction: CGFloat
+    var phase: CGFloat
+    var idleOpacity: Double
+
+    var animatableData: CGFloat {
+        get { phase }
+        set { phase = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let p = min(max(phase, 0), 1)
+        let theta = p * .pi / 2
+        let half = UIScreen.main.bounds.width / 2
+        var angle: Double = 0
+        var offsetX: CGFloat = 0
+        var shadeAmount: Double = 0
+        var opacity = idleOpacity
+        switch role {
+        case .idle:
+            break
+        case .from:
+            angle = Double(-direction * 90 * p)
+            offsetX = -direction * half * sin(theta)
+            shadeAmount = Double(p)
+            opacity = 1
+        case .to:
+            angle = Double(direction * 90 * (1 - p))
+            offsetX = direction * half * cos(theta)
+            shadeAmount = Double(1 - p)
+            opacity = 1
+        }
+        // 渐暗朝外侧：旧面外侧与转走方向同侧、新面外侧与
+        // 转入方向同侧，共享棱一侧透明
+        let isFrom = role == .from
+        let darkEnd: UnitPoint =
+            (direction > 0) == isFrom ? .leading : .trailing
+        let darkStart: UnitPoint =
+            darkEnd == .leading ? .trailing : .leading
+        return content
+            .compositingGroup()
+            .overlay {
+                if role != .idle {
+                    LinearGradient(
+                        colors: [.clear, Color.black.opacity(0.30)],
+                        startPoint: darkStart, endPoint: darkEnd)
+                        .opacity(shadeAmount)
+                        .allowsHitTesting(false)
+                }
+            }
+            .rotation3DEffect(.degrees(angle),
+                              axis: (x: 0, y: 1, z: 0),
+                              anchor: .center,
+                              perspective: 0.25)
+            .opacity(opacity)
+            .offset(x: offsetX)
     }
 }
 
