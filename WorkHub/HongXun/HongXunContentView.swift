@@ -595,26 +595,47 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           }
           // 同行「搜索」按钮（截图形态：搜索框右侧红字搜索）：
           // 只认文字恰为搜索、与输入框同行（中心线接近）、在框
-          // 右侧不远处的最小可见元素；不点提交/保存/查询等其它按钮。
+          // 右侧不远处的最小可见元素；不点提交/保存等其它按钮。
           function findSearchButton(){
             var tr = target.getBoundingClientRect();
             if (!tr || tr.width <= 0 || tr.height <= 0) return null;
             var tcy = (tr.top + tr.bottom) / 2;
             var els = target.ownerDocument.querySelectorAll(
               'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
-            var best = null, bestArea = 0;
+            var best = null, bestScore = 99, bestArea = 0;
             for (var i = 0; i < els.length; i++) {
               var el = els[i];
               if (el === target || el.disabled) continue;
-              if (normText(el.innerText || el.textContent || el.value || '') !== '搜索') continue;
+              var txt = normText(el.innerText || el.textContent || el.value || '');
+              if (txt !== '搜索' && txt !== '查询') continue;
               var r = el.getBoundingClientRect();
-              if (r.width <= 0 || r.height <= 0 || r.width > 160 || r.height > 90) continue;
-              if (Math.abs((r.top + r.bottom) / 2 - tcy) > Math.max(26, tr.height * 0.7)) continue;
-              if (r.left < tr.right - 8 || r.left - tr.right > 200) continue;
+              if (r.width <= 0 || r.height <= 0 || r.width > 200 || r.height > 90) continue;
               var st = el.ownerDocument.defaultView.getComputedStyle(el);
               if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+              var score = 99;
+              // 同行右侧优先（搜索框形态），搜索优先于查询。
+              if (Math.abs((r.top + r.bottom) / 2 - tcy) <= Math.max(26, tr.height * 0.7)
+                  && r.left >= tr.right - 8 && r.left - tr.right <= 200) {
+                score = txt === '搜索' ? 0 : 1;
+              } else {
+                // 其它页面：同单输入框容器内的搜索/查询按钮兜底
+                // （按钮在框下方等），多框容器不猜，防点错查询。
+                var cur = target.parentElement;
+                for (var depth = 0; depth < 5 && cur; depth++) {
+                  var cr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+                  if (cr && cr.height > 0 && cr.height <= 260
+                      && containerInputCount(cur) === 1 && cur.contains(el)) {
+                    score = txt === '搜索' ? 2 : 3;
+                    break;
+                  }
+                  cur = cur.parentElement;
+                }
+              }
+              if (score >= 99) continue;
               var area = r.width * r.height;
-              if (!best || area < bestArea) { best = el; bestArea = area; }
+              if (!best || score < bestScore || (score === bestScore && area < bestArea)) {
+                best = el; bestScore = score; bestArea = area;
+              }
             }
             return best;
           }
@@ -763,6 +784,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var btn = newConfirmButton();
             if (btn) {
               if (window.__vwmsFillToken !== myFillToken) return 'superseded';
+              if (window.__vwmsLastConfirmVin === v
+                  && Date.now() - (window.__vwmsLastConfirmAt || 0) < 2500) {
+                return searched ? 'searched' : 'filled';
+              }
+              window.__vwmsLastConfirmAt = Date.now();
+              window.__vwmsLastConfirmVin = v;
               tapEl(btn); return 'confirmed';
             }
             await sleep(60);
@@ -1269,6 +1296,70 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 && window.__vwmsLastSearchVin === v
                 && Date.now() - (window.__vwmsLastSearchAt || 0) < 2500) return;
             var href0 = location.href;
+            // 填入前已有确认快照：只点填后新出现且关联本次 VIN 的
+            // 确认，旧弹窗/常驻确认不点，防重复提交。
+            function visibleConfirmsTap(){
+              var out = [];
+              var els = document.querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.disabled) continue;
+                if (((el.innerText || el.textContent || el.value || '') + '')
+                    .replace(/\s+/g, '') !== '确认') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                out.push(el);
+              }
+              return out;
+            }
+            function confirmSigTap(el){
+              var r = el.getBoundingClientRect();
+              return '确认|' + Math.round(r.left / 4) + ',' + Math.round(r.top / 4) + ','
+                + Math.round(r.width / 4) + ',' + Math.round(r.height / 4);
+            }
+            var preConfirms = visibleConfirmsTap();
+            var preSigs = preConfirms.map(confirmSigTap);
+            function pollNewConfirm(){
+              var waited = 0;
+              var timer = setInterval(function(){
+                waited += 60;
+                if (waited > 3000 || location.href !== href0) { clearInterval(timer); return; }
+                var now = visibleConfirmsTap();
+                var best = null, bestArea = 0;
+                for (var i = 0; i < now.length; i++) {
+                  if (preConfirms.indexOf(now[i]) >= 0) continue;
+                  if (preSigs.indexOf(confirmSigTap(now[i])) >= 0) continue;
+                  var node = now[i], related = false, bad = false;
+                  for (var up = 0; up < 6 && node; up++) {
+                    var t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, '');
+                    if (t.length <= 300 && /失败|错误|异常|过期|删除|不存在|无权限/.test(t)) { bad = true; break; }
+                    if (t.indexOf(v) >= 0) { related = true; break; }
+                    if (t.length <= 300 && (t.indexOf('VIN') >= 0 || t.indexOf('车架号') >= 0)) { related = true; break; }
+                    node = node.parentElement;
+                  }
+                  if (bad || !related) continue;
+                  var r = now[i].getBoundingClientRect();
+                  var area = r.width * r.height;
+                  if (!best || area < bestArea) { best = now[i]; bestArea = area; }
+                }
+                if (best) {
+                  clearInterval(timer);
+                  if (window.__vwmsLastConfirmVin === v
+                      && Date.now() - (window.__vwmsLastConfirmAt || 0) < 2500) return;
+                  window.__vwmsLastConfirmAt = Date.now();
+                  window.__vwmsLastConfirmVin = v;
+                  var br2 = best.getBoundingClientRect();
+                  try {
+                    best.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true,
+                      clientX: br2.left + br2.width / 2, clientY: br2.top + br2.height / 2,
+                      button:0, buttons:1, view:window}));
+                  } catch(err) {}
+                }
+              }, 60);
+            }
             setTimeout(function(){
               if (location.href !== href0) return;
               if (normVal(inp.value) !== normVal(v)) return;
@@ -1280,20 +1371,38 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               var tcy = (tr.top + tr.bottom) / 2;
               var els = document.querySelectorAll(
                 'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
-              var best = null, bestArea = 0;
+              var best = null, bestScore = 99, bestArea = 0;
               for (var i = 0; i < els.length; i++) {
                 var el = els[i];
                 if (el === inp || el.disabled) continue;
-                if (((el.innerText || el.textContent || el.value || '') + '')
-                    .replace(/\\s+/g, '') !== '搜索') continue;
+                var txt = ((el.innerText || el.textContent || el.value || '') + '')
+                  .replace(/\s+/g, '');
+                if (txt !== '搜索' && txt !== '查询') continue;
                 var r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0 || r.width > 160 || r.height > 90) continue;
-                if (Math.abs((r.top + r.bottom) / 2 - tcy) > Math.max(26, tr.height * 0.7)) continue;
-                if (r.left < tr.right - 8 || r.left - tr.right > 200) continue;
+                if (r.width <= 0 || r.height <= 0 || r.width > 200 || r.height > 90) continue;
                 var st = window.getComputedStyle(el);
                 if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                var score = 99;
+                if (Math.abs((r.top + r.bottom) / 2 - tcy) <= Math.max(26, tr.height * 0.7)
+                    && r.left >= tr.right - 8 && r.left - tr.right <= 200) {
+                  score = txt === '搜索' ? 0 : 1;
+                } else {
+                  var cur = inp.parentElement;
+                  for (var depth = 0; depth < 5 && cur; depth++) {
+                    var cr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+                    if (cr && cr.height > 0 && cr.height <= 260
+                        && containerInputCount(cur) === 1 && cur.contains(el)) {
+                      score = txt === '搜索' ? 2 : 3;
+                      break;
+                    }
+                    cur = cur.parentElement;
+                  }
+                }
+                if (score >= 99) continue;
                 var area = r.width * r.height;
-                if (!best || area < bestArea) { best = el; bestArea = area; }
+                if (!best || score < bestScore || (score === bestScore && area < bestArea)) {
+                  best = el; bestScore = score; bestArea = area;
+                }
               }
               window.__vwmsLastSearchAt = Date.now();
               window.__vwmsLastSearchVin = v;
@@ -1305,6 +1414,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                     clientX: br.left + br.width / 2, clientY: br.top + br.height / 2,
                     button:0, buttons:1, view:window}));
                 } catch(err) {}
+                pollNewConfirm();
                 return;
               }
               var hint = vinHintText(inp);
@@ -1324,6 +1434,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                     new CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(err) {}
                 }
               }
+              pollNewConfirm();
             }, 150);
           }
           // 真实编辑插入；尝试成败都登记（失败同一次点按不反复
