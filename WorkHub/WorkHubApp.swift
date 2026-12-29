@@ -40,6 +40,9 @@ final class HubModel: ObservableObject {
     @Published var visited: Set<Int> = []
     /// 右滑回主页跟手位移（0 = 未滑动）
     @Published var dragOffset: CGFloat = 0
+    /// 右侧快捷条切换折叠翻页进行中：期间隐藏快捷条、屏蔽左边缘
+    /// 右滑与各软件层点按，动画结束复位，防中途手势叠加错位。
+    @Published var isSwitching = false
     /// 状态栏/Home 指示条安全区（扫码页 ignoresSafeArea 会让容器
     /// 安全区失效，故从窗口读取真实值）。
     @Published var topInset: CGFloat = 54
@@ -103,6 +106,21 @@ struct WorkHubRootView: View {
     /// 重合成网页层是卡顿主因）；玻璃效果卡片/快捷条不变。
     @State private var enteringScale: CGFloat = 1
     @State private var enteringOpacity: Double = 1
+    /// 右侧快捷条切换 Foldy 折叠分屏（仿 insanearts/foldy 的
+    /// 折叠展开感，纯 SwiftUI 实现、不引入第三方依赖）：旧软件
+    /// 绕一侧竖直铰链 rotation3D（Y 轴+透视）折叠翻走，新软件
+    /// 从另一侧铰链折叠状态展开翻正，两屏像折叠屏两半同时
+    /// 开合；折叠面带渐变变暗/白色毛玻璃感与铰链阴影，角度
+    /// 上限 78° 不翻到背面、不镜像。foldFrom/foldTo 为两屏 id，
+    /// foldDirection +1 = 目标顺序在后（旧屏铰链在左、向左
+    /// 翻走，新屏铰链在右、从右侧展开），-1 反之；foldPhase
+    /// 0→1 驱动角度/位移/明暗合成变换，约 0.65 秒。模块只
+    /// 做变换不重建，常驻与登录态不变。
+    @State private var foldFrom: Int? = nil
+    @State private var foldTo: Int? = nil
+    @State private var foldDirection: CGFloat = 1
+    @State private var foldPhase: CGFloat = 0
+    @State private var foldGeneration = 0
 
     private let apps: [HubApp] = [
         HubApp(id: 0, title: "上汽仓储", subtitle: "荣威，名爵出入库", icon: "building.2.fill", color: .teal),
@@ -137,35 +155,92 @@ struct WorkHubRootView: View {
                 .allowsHitTesting(model.activeApp == nil)
                 .accessibilityHidden(model.activeApp != nil)
 
+            // 折叠翻页期间的深色衬底：两屏折起露出的缝隙是暗色
+            // 纵深而不是白底，衬出折叠屏开合的立体感
+            if model.isSwitching {
+                LinearGradient(colors: [Color(red: 0.10, green: 0.11, blue: 0.16),
+                                        Color(red: 0.16, green: 0.17, blue: 0.24)],
+                               startPoint: .leading, endPoint: .trailing)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
             ZStack {
                 if model.visited.contains(0) {
                     VWMSContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        .opacity(model.activeApp == 0 ? 1 : 0)
-                        .allowsHitTesting(model.activeApp == 0)
+                        .overlay { foldShade(for: 0) }
+                        .brightness(foldBrightness(for: 0))
+                        .saturation(foldSaturation(for: 0))
+                        .scaleEffect(x: foldScaleX(for: 0),
+                                     y: foldScaleY(for: 0),
+                                     anchor: foldAnchor(for: 0))
+                        .rotation3DEffect(.degrees(foldAngle(for: 0)),
+                                          axis: (x: 0, y: 1, z: 0),
+                                          anchor: foldAnchor(for: 0),
+                                          perspective: 0.45)
+                        .opacity(foldOpacity(for: 0))
+                        .offset(x: foldOffset(for: 0))
+                        .zIndex(foldZIndex(for: 0))
+                        .allowsHitTesting(model.activeApp == 0 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 0)
                 }
                 if model.visited.contains(1) {
                     ScannerRootView(topInset: model.topInset)
-                        .opacity(model.activeApp == 1 ? 1 : 0)
-                        .allowsHitTesting(model.activeApp == 1)
+                        .overlay { foldShade(for: 1) }
+                        .brightness(foldBrightness(for: 1))
+                        .saturation(foldSaturation(for: 1))
+                        .scaleEffect(x: foldScaleX(for: 1),
+                                     y: foldScaleY(for: 1),
+                                     anchor: foldAnchor(for: 1))
+                        .rotation3DEffect(.degrees(foldAngle(for: 1)),
+                                          axis: (x: 0, y: 1, z: 0),
+                                          anchor: foldAnchor(for: 1),
+                                          perspective: 0.45)
+                        .opacity(foldOpacity(for: 1))
+                        .offset(x: foldOffset(for: 1))
+                        .zIndex(foldZIndex(for: 1))
+                        .allowsHitTesting(model.activeApp == 1 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 1)
                 }
                 if model.visited.contains(2) {
                     YuDiaoBiaoContentView()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        .opacity(model.activeApp == 2 ? 1 : 0)
-                        .allowsHitTesting(model.activeApp == 2)
+                        .overlay { foldShade(for: 2) }
+                        .brightness(foldBrightness(for: 2))
+                        .saturation(foldSaturation(for: 2))
+                        .scaleEffect(x: foldScaleX(for: 2),
+                                     y: foldScaleY(for: 2),
+                                     anchor: foldAnchor(for: 2))
+                        .rotation3DEffect(.degrees(foldAngle(for: 2)),
+                                          axis: (x: 0, y: 1, z: 0),
+                                          anchor: foldAnchor(for: 2),
+                                          perspective: 0.45)
+                        .opacity(foldOpacity(for: 2))
+                        .offset(x: foldOffset(for: 2))
+                        .zIndex(foldZIndex(for: 2))
+                        .allowsHitTesting(model.activeApp == 2 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 2)
                 }
                 if model.visited.contains(3) {
                     HongXunContentView()
                         .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
-                        .opacity(model.activeApp == 3 ? 1 : 0)
-                        .allowsHitTesting(model.activeApp == 3)
+                        .overlay { foldShade(for: 3) }
+                        .brightness(foldBrightness(for: 3))
+                        .saturation(foldSaturation(for: 3))
+                        .scaleEffect(x: foldScaleX(for: 3),
+                                     y: foldScaleY(for: 3),
+                                     anchor: foldAnchor(for: 3))
+                        .rotation3DEffect(.degrees(foldAngle(for: 3)),
+                                          axis: (x: 0, y: 1, z: 0),
+                                          anchor: foldAnchor(for: 3),
+                                          perspective: 0.45)
+                        .opacity(foldOpacity(for: 3))
+                        .offset(x: foldOffset(for: 3))
+                        .zIndex(foldZIndex(for: 3))
+                        .allowsHitTesting(model.activeApp == 3 && !model.isSwitching)
                         .accessibilityHidden(model.activeApp != 3)
                 }
             }
@@ -185,8 +260,9 @@ struct WorkHubRootView: View {
             // 一直留在层级里（只改透明度/位移），主程序不退出时
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
 
-            if let active = model.activeApp, model.dragOffset == 0, !isOpening {
-                SideSwitcherView(active: active, apps: apps, model: model)
+            if let active = model.activeApp, model.dragOffset == 0, !isOpening, !model.isSwitching {
+                SideSwitcherView(active: active, apps: apps, model: model,
+                                 onSwitch: { switchWithFold(to: $0) })
                     .zIndex(9)
             }
 
@@ -258,6 +334,152 @@ struct WorkHubRootView: View {
                     if abs(model.bottomInset - bottom) > 0.5 {
                         model.bottomInset = bottom
                     }
+                }
+            }
+        }
+    }
+
+    /// 折叠铰链位置：旧屏铰链在它翻走的那一侧（目标在后
+    /// foldDirection=+1 时旧屏向左翻、铰链在左缘；目标在前
+    /// 反之），新屏铰链在另一侧、从那一侧展开翻正。非参与层
+    /// 中心锚点、角度为 0，恒等变换不影响常驻层。
+    private func foldAnchor(for id: Int) -> UnitPoint {
+        if id == foldFrom { return foldDirection > 0 ? .leading : .trailing }
+        if id == foldTo { return foldDirection > 0 ? .trailing : .leading }
+        return .center
+    }
+
+    /// 折叠角度（Y 轴）：旧屏 0→78° 绕铰链折叠翻走，新屏
+    /// 78°→0 从折叠状态展开翻正；两屏符号相反，像折叠屏
+    /// 两半相对开合。上限 78° 不越过 90°，不露背面、不镜像。
+    private func foldAngle(for id: Int) -> Double {
+        if id == foldFrom { return Double(-foldDirection * 78 * foldPhase) }
+        if id == foldTo { return Double(foldDirection * 78 * (1 - foldPhase)) }
+        return 0
+    }
+
+    /// 折叠位移：旧屏随折叠向铰链侧轻移出画，新屏从铰链侧
+    /// 轻移入位，与透视压缩叠加出拉伸感；幅度小不露大缝。
+    private func foldOffset(for id: Int) -> CGFloat {
+        let width = UIScreen.main.bounds.width
+        if id == foldFrom { return -foldDirection * width * 0.07 * foldPhase }
+        if id == foldTo { return foldDirection * width * 0.07 * (1 - foldPhase) }
+        return 0
+    }
+
+    /// 折叠面明暗：折起的面变暗、展开的面恢复，模拟折叠屏
+    /// 两半受光不同；同时略降饱和，毛玻璃式的雾感。
+    private func foldBrightness(for id: Int) -> Double {
+        if id == foldFrom { return Double(-0.32 * foldPhase) }
+        if id == foldTo { return Double(-0.32 * (1 - foldPhase)) }
+        return 0
+    }
+
+    private func foldSaturation(for id: Int) -> Double {
+        if id == foldFrom { return Double(1 - 0.25 * foldPhase) }
+        if id == foldTo { return Double(1 - 0.25 * (1 - foldPhase)) }
+        return 1
+    }
+
+    /// 折叠压缩/拉伸：横向随折叠略收、纵向略缩，强化透视
+    /// 折叠的形变感（rotation3D 已做主要透视压缩，这里只
+    /// 补一点，避免露缝过大）。
+    private func foldScaleX(for id: Int) -> CGFloat {
+        if id == foldFrom { return 1 - 0.05 * foldPhase }
+        if id == foldTo { return 1 - 0.05 * (1 - foldPhase) }
+        return 1
+    }
+
+    private func foldScaleY(for id: Int) -> CGFloat {
+        if id == foldFrom { return 1 - 0.02 * foldPhase }
+        if id == foldTo { return 1 - 0.02 * (1 - foldPhase) }
+        return 1
+    }
+
+    /// 折叠中旧/新两屏都全不透明（不淡入淡出，避免半透明
+    /// 叠加与网页层重合成）；其余仍按 activeApp。
+    private func foldOpacity(for id: Int) -> Double {
+        if id == foldFrom || id == foldTo { return 1 }
+        return model.activeApp == id ? 1 : 0
+    }
+
+    /// 旧屏在上折叠翻走、逐步露出底下展开的新屏；其余在下。
+    private func foldZIndex(for id: Int) -> Double {
+        if id == foldFrom { return 2 }
+        if id == foldTo { return 1 }
+        return 0
+    }
+
+    /// 折叠面渐变遮罩（随表面一起折叠）：自由边一侧渐暗 +
+    /// 铰链侧一道白色毛玻璃高光，模拟折叠面受光与铰链阴影；
+    /// 不对 WKWebView 做实时 blur（每帧重算模糊必卡），用
+    /// 渐变+变暗+降饱和做出毛玻璃/变暗拉伸感。非参与层无
+    /// 遮罩，不给常驻层加常驻合成层；遮罩不拦截点按。
+    @ViewBuilder
+    private func foldShade(for id: Int) -> some View {
+        if id == foldFrom || id == foldTo {
+            let isFrom = id == foldFrom
+            let amount = isFrom ? foldPhase : 1 - foldPhase
+            // 渐暗方向：旧屏自由边在铰链对侧、新屏自由边也在
+            // 铰链对侧，两者渐暗都朝各自自由边
+            let darkStart: UnitPoint = (foldDirection > 0) == isFrom ? .leading : .trailing
+            let darkEnd: UnitPoint = darkStart == .leading ? .trailing : .leading
+            ZStack {
+                LinearGradient(colors: [.clear,
+                                        Color.black.opacity(Double(0.38 * amount))],
+                               startPoint: darkStart, endPoint: darkEnd)
+                LinearGradient(colors: [Color.white.opacity(Double(0.16 * amount)),
+                                        .clear],
+                               startPoint: darkStart, endPoint: darkEnd)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// 右侧快捷按钮切换软件：Foldy 折叠分屏过渡——旧软件绕
+    /// 竖直铰链折叠翻走、新软件从另一侧折叠展开翻正，方向按
+    /// 目标在主页顺序中的位置（目标在后：旧屏向左翻、新屏
+    /// 从右侧展开；目标在前反之），约 0.65 秒。只动画合成
+    /// 变换，模块常驻、登录态不变；主页放大进入/右滑回主页/
+    /// 快捷条拖动防误触均不走此动画、不受影响。折叠中重复
+    /// 切换、左边缘右滑、各层点按均屏蔽（isSwitching），
+    /// 结束复位，防重复切换叠加错位。
+    private func switchWithFold(to target: Int) {
+        guard let current = model.activeApp, current != target,
+              !model.isSwitching, !isOpening, model.dragOffset == 0 else { return }
+        let order = orderedApps.map(\.id)
+        let fromIndex = order.firstIndex(of: current) ?? current
+        let toIndex = order.firstIndex(of: target) ?? target
+        foldGeneration += 1
+        let generation = foldGeneration
+        model.isSwitching = true
+        model.dismissKeyboard()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // 先无动画把新屏置于折叠起始位、旧屏原位，再切 activeApp
+        // （新模块首次进入也在此常驻挂载），下一帧才启动折叠，
+        // 保证起始帧真实渲染不被合并掉
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) {
+            enteringScale = 1
+            enteringOpacity = 1
+            foldFrom = current
+            foldTo = target
+            foldDirection = toIndex > fromIndex ? 1 : -1
+            foldPhase = 0
+        }
+        model.open(target)
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.65)) {
+                foldPhase = 1
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.72) {
+                guard foldGeneration == generation else { return }
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) {
+                    foldFrom = nil
+                    foldTo = nil
+                    foldPhase = 0
+                    model.isSwitching = false
                 }
             }
         }
@@ -512,6 +734,8 @@ struct SideSwitcherView: View {
     let active: Int
     let apps: [HubApp]
     let model: HubModel
+    /// 切换软件走根视图折叠翻页过渡，不再直接 model.open 瞬切
+    let onSwitch: (Int) -> Void
     @State private var switcherExpanded = false
     @State private var switcherWork: DispatchWorkItem?
     /// 已提交位置（持久化）：只在松手时写一次，拖动中绝不写
@@ -684,7 +908,7 @@ struct SideSwitcherView: View {
                                 guard !tapWasDrag() else { return }
                                 switcherExpanded = false
                                 switcherWork?.cancel()
-                                model.open(app.id)
+                                onSwitch(app.id)
                             } label: {
                                 VStack(spacing: 4) {
                                     Image(systemName: app.icon)
@@ -775,7 +999,7 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     weak var model: HubModel?
 
     @objc func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
-        guard let model, model.activeApp != nil else { return }
+        guard let model, model.activeApp != nil, !model.isSwitching else { return }
         let width = pan.view?.bounds.width ?? 390
         let dx = pan.translation(in: pan.view).x
         switch pan.state {
@@ -814,7 +1038,7 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        model?.activeApp != nil
+        model?.activeApp != nil && model?.isSwitching == false
     }
 
     func gestureRecognizer(
