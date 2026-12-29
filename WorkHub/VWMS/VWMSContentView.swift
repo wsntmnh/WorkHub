@@ -132,6 +132,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         }
     }
     /// 下线扫描出现新的扫描成功信息后，自动进入下线驳运；账号页可关。
+    /// 上汽检测提示（底部小条）：默认关闭，账号页开关独立持久化。
+    @Published var diagEnabled: Bool {
+        didSet { UserDefaults.standard.set(diagEnabled, forKey: "vwms.diag.enabled") }
+    }
+    /// 上汽点框检测显示（底部小条，不挡操作）：最近一次点按判定。
+    @Published var vinTapDiag = "上汽检测：等待点 VIN 框"
     @Published var offlineScanToTransferEnabled: Bool {
         didSet {
             UserDefaults.standard.set(offlineScanToTransferEnabled,
@@ -225,12 +231,14 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true,
                                                   "vwms.autologin.enabled": true,
                                                   "vwms.vintapscan.enabled": true,
-                                                  "vwms.offlineScanToTransfer.enabled": true])
+                                                  "vwms.offlineScanToTransfer.enabled": true,
+                                                  "vwms.diag.enabled": false])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
         autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
         vinTapScanEnabled = UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")
         offlineScanToTransferEnabled =
             UserDefaults.standard.bool(forKey: "vwms.offlineScanToTransfer.enabled")
+        diagEnabled = UserDefaults.standard.bool(forKey: "vwms.diag.enabled")
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 持久化数据存储（切勿改 nonPersistent）：Cookie / localStorage
@@ -1500,6 +1508,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var awaiting = false;
           var awaitingTimer = null;
           var hardSuppressUntil = 0;
+          function diag(msg){
+            try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'vinTapDiag', msg:msg}); } catch(err) {}
+          }
           function setAwaiting(){
             awaiting = true;
             if (awaitingTimer) clearTimeout(awaitingTimer);
@@ -1608,7 +1619,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             return null;
           }
           function handle(target, e){
-            if (!window.__vwmsVinTapScanEnabled) return false;
+            if (!window.__vwmsVinTapScanEnabled) { diag('点框判定：扫码开关关'); return false; }
             // touchstart/touchend 没有 clientX/clientY，坐标在 touches 里；
             // 不取出来位置判断会失效，下方区域点按误开扫码（与鸿讯同类问题）
             var ex = e && e.clientX, ey = e && e.clientY;
@@ -1629,7 +1640,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               return false;
             }
             var el = findVinInput(target, ex, ey);
-            if (!el) return false;
+            if (!el) { diag('点框判定：没认出 VIN 框'); return false; }
             var now = Date.now();
             if (now < allowUntil) return false;
             if (skipNextUntil) {
@@ -1642,6 +1653,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             }
             if (e) { e.preventDefault(); e.stopPropagation(); }
             try { el.blur(); } catch(err) {}
+            diag('点框判定：认出 VIN 框，开扫码');
             if (awaiting) return true;
             setAwaiting();
             try {
@@ -1666,7 +1678,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
 
     /// 网页点 VIN 框请求扫码：开关开且不重复时通知界面打开扫码页。
     func handleVinTapScanRequest() {
-        guard vinTapScanEnabled else { return }
+        guard vinTapScanEnabled else {
+            vinTapDiag = "上汽检测：收到扫码请求但开关关"
+            return
+        }
         let now = Date()
         // 原生抑制门：只挡扫码关闭动画期 0.8 秒的延迟请求；
         // 能走到这里的请求源于真实点按（JS 已滤合成事件），
@@ -1675,6 +1690,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
         lastVinTapScanAt = now
         vinTapScanActive = true
+        vinTapDiag = "上汽检测：已收到扫码请求，打开扫码页"
         onRequestScan?()
     }
 
@@ -2505,6 +2521,8 @@ extension VWMSWebViewModel: WKScriptMessageHandler {
                let child = body["child"] as? String,
                let url = body["url"] as? String {
                 self.rememberRoute(child: child, url: url)
+            } else if type == "vinTapDiag", let msg = body["msg"] as? String {
+                self.vinTapDiag = "上汽检测：" + msg
             } else if type == "vinTapScan" {
                 self.handleVinTapScanRequest()
             } else if type == "manualLoginEdit" {
@@ -3115,6 +3133,18 @@ struct VWMSContentView: View {
                     .transition(.opacity)
             }
         }
+        .overlay(alignment: .bottom) {
+            if model.diagEnabled {
+                Text(model.vinTapDiag)
+                    .font(.caption2)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+            }
+        }
         .animation(.easeInOut(duration: 0.2), value: model.toast)
         .fullScreenCover(isPresented: $showingScanner) {
             ScannerView(
@@ -3296,6 +3326,7 @@ struct VWMSContentView: View {
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
                     Toggle("扫描后自动进驳运", isOn: $model.offlineScanToTransferEnabled)
+                    Toggle("上汽检测提示", isOn: $model.diagEnabled)
                 } footer: {
                     Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运并填入后 6 位、自动点确认。")
                 }
