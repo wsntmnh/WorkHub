@@ -282,7 +282,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        loadHome()
+        // 1.7.40 分帧打开：挂载时不 load（建 WKWebView 与首次
+        // load/WebContent 进程启动错开帧），等根视图激活本模块
+        // 发 tabChanged 后再 load，避免点击同帧内存峰值闪退。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(hubTabChanged(_:)),
+            name: Notification.Name("WorkHub.tabChanged"), object: nil)
         // 从后台回来时 session 可能已过期落回登录页，重新检测自动登录。
         NotificationCenter.default.addObserver(
             self, selector: #selector(appDidBecomeActive),
@@ -294,7 +299,25 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         checkPendingCredentialSave()
     }
 
+    private var didStartInitialLoad = false
+    @objc private func hubTabChanged(_ note: Notification) {
+        guard (note.userInfo?["index"] as? Int) == 0 else { return }
+        startInitialLoadIfNeeded()
+    }
+
+    /// 首次激活才 load，且再错开一帧（激活帧先让 tabChanged
+    /// 其它监听/起始帧提交）；只 load 一次，之后常驻不重载，
+    /// 登录态与页面状态不变。
+    private func startInitialLoadIfNeeded() {
+        guard !didStartInitialLoad else { return }
+        didStartInitialLoad = true
+        DispatchQueue.main.async { [weak self] in
+            self?.loadHome()
+        }
+    }
+
     func loadHome() {
+        didStartInitialLoad = true
         loadError = nil
         webView.load(URLRequest(url: Self.homeURL))
     }
@@ -2598,7 +2621,27 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         setupControls()
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapToFocus(_:)))
         view.addGestureRecognizer(tap)
+        // 内存警告（根视图转发）：停相机释放帧缓冲，扫码页还
+        // 在屏上则稍后自动恢复，不动网页登录态
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(workHubMemoryWarning),
+            name: Notification.Name("WorkHub.memoryWarning"), object: nil)
         checkPermission()
+    }
+
+    @objc private func workHubMemoryWarning() {
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
+        setTorch(on: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.view.window != nil, !self.delivered else { return }
+            self.sessionQueue.async { [session = self.session] in
+                if !session.inputs.isEmpty && !session.isRunning {
+                    session.startRunning()
+                }
+            }
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
