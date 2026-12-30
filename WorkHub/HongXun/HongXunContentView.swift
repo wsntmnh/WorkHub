@@ -3108,9 +3108,10 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
                 self.session.addOutput(output)
                 output.setMetadataObjectsDelegate(self, queue: .main)
                 // AVFoundation 支持的全部码制（与设备可用类型取交集）：
-                // 无计划移位等页面的标签可能是 Code39Mod43 等少见码制，
-                // 漏一种就扫不到、卡在扫码页。扫到任意码立即返回，
-                // 不做码制/VIN 校验过滤。
+                // 车架号标签可能是 Code39Mod43 等少见码制，漏一种就
+                // 扫不到。码制全开，但内容只认 17 位车架号（1.7.49
+                // Ws 要求）：其它二维码/条形码一律忽略、继续扫，
+                // 不返回、不填入。
                 let wanted: [AVMetadataObject.ObjectType] = [
                     .qr, .ean13, .ean8, .code128, .code39, .code39Mod43,
                     .code93, .upce, .pdf417, .aztec, .dataMatrix,
@@ -3166,19 +3167,34 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
             guard let readable = object as? AVMetadataMachineReadableCodeObject,
                   let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty else { continue }
+            // 只认车架号：非 VIN 码忽略，继续看同帧其它码。
+            guard let vin = Self.vinOnly(value) else { continue }
             // 同帧多码先取二维码，立即返回（二维码 > 条形码 > OCR）。
             if readable.type == .qr {
-                handleCode(value, isQR: true)
+                handleCode(vin, isQR: true)
                 return
             }
-            if barcode == nil { barcode = value }
+            if barcode == nil { barcode = vin }
         }
         if let barcode { handleCode(barcode, isQR: false) }
     }
 
+    /// 只认车架号（1.7.49）：内容本身是 17 位 VIN 才接受；
+    /// 带 "VIN:"、空格、括号等前后噪声时，提取出的 17 位必须
+    /// 校验位正确才接受，避免网址/单号里凑出一段假 VIN。
+    /// 非 VIN 返回 nil，调用方忽略并继续扫。
+    static func vinOnly(_ value: String) -> String? {
+        if let exact = ScanRecord.vinString(from: value) { return exact }
+        guard let vin = ScanRecord.vinInText(value),
+              ScanRecord.isValidCheckDigit(vin) else { return nil }
+        return vin
+    }
+
     /// 二维码立即接受；条形码暂存等约 0.8 秒看二维码能否识别，
     /// 超时才接受条形码。硬件解码与 Vision 兜底共用此入口。
-    private func handleCode(_ value: String, isQR: Bool) {
+    /// 入口再把一道：非 VIN 内容直接丢弃、继续扫，不填入。
+    private func handleCode(_ rawValue: String, isQR: Bool) {
+        guard let value = Self.vinOnly(rawValue) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.delivered else { return }
             if isQR {
@@ -3240,11 +3256,13 @@ final class HongXunHongXunScannerViewController: UIViewController, AVCaptureMeta
             for obs in results {
                 guard let value = obs.payloadStringValue?
                     .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { continue }
+                // 只认车架号：非 VIN 码忽略，继续看其它码/OCR。
+                guard let vin = Self.vinOnly(value) else { continue }
                 if obs.symbology == .qr {
-                    handleCode(value, isQR: true)
+                    handleCode(vin, isQR: true)
                     return
                 }
-                if barcode == nil { barcode = value }
+                if barcode == nil { barcode = vin }
             }
             if let barcode { handleCode(barcode, isQR: false) }
         }
