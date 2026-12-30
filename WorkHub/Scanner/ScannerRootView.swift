@@ -32,14 +32,16 @@ final class ScanLaunchGate {
 }
 
 /// 当前模块闸：仓储工作台靠 WorkHub.tabChanged 通知传递激活状态
-/// （index 1 = 车架号扫码，-1 = 主页，其余为其它模块）。扫码视图只在
-/// 首次进入扫码模块后才创建（WorkHubApp 的 visited 机制），所以初始
-/// 按激活处理，不破坏扫码页正常启动；之后切走/切回由通知更新。
+/// （index 1 = 车架号扫码，-1 = 主页，其余为其它模块）。1.7.40
+/// 分帧打开：扫码模块先挂载、等帧后才激活，挂载期间闸必须为
+/// 未激活，相机/定位/权限框都等激活 tabChanged 才启动，不与
+/// 挂载和打开动画同帧抢内存；初始值因此为 false，首次激活
+/// 通知把它打开（pendingCameraSetup/定位意图都会补走）。
 /// generation 每次切换递增，异步回调（OCR/相册/定位反解析）靠它
 /// 识别自己是不是已经过期。
 final class ScannerModuleGate {
     static let shared = ScannerModuleGate()
-    private(set) var isActive = true
+    private(set) var isActive = false
     private(set) var generation = 0
 
     private init() {
