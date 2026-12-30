@@ -82,6 +82,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     @Published var canGoBack = false
     @Published var loadError: String?
     @Published var toast: String?
+    @Published var toastIsSuccess = false
     @Published var pendingExternalURL: URL?
     /// 扫码页由 model 直接驱动：旧版靠 View 的 @State 闭包回调，
     /// 视图重建后闭包可能指向已失效的 State 存储，点了没反应。
@@ -276,13 +277,17 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         if webView.canGoBack { webView.goBack() }
     }
 
-    func showToast(_ text: String) {
-        toast = text
-        toastTask?.cancel()
-        toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
-            if !Task.isCancelled {
-                await MainActor.run { self?.toast = nil }
+    func showToast(_ text: String, success: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.toast = text
+            self.toastIsSuccess = success
+            self.toastTask?.cancel()
+            self.toastTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled {
+                    await MainActor.run { self?.toast = nil; self?.toastIsSuccess = false }
+                }
             }
         }
     }
@@ -959,7 +964,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
               window.__vwmsLastConfirmAt = Date.now();
               window.__vwmsLastConfirmVin = v;
-              tapEl(btn); return 'confirmed';
+              tapEl(btn); return searched ? 'searched+confirmed' : 'confirmed';
             }
             await sleep(60);
             waited += 60;
@@ -977,7 +982,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 // 填入完成只续软抑制（挡页面自动聚焦/合成点击重开
                 // 网页慢扫码），不续硬抑制：真实点按立即放行，
                 // 不再出现扫码后约 7 秒点框无反应。
-                if code == "confirmed" || code == "filled" || code == "searched" {
+                if code == "confirmed" || code == "searched+confirmed" || code == "filled" || code == "searched" {
                     self.vinTapSoftSuppressUntil = Date().addingTimeInterval(5)
                     self.webView.evaluateJavaScript(
                         "window.__vwmsVinTapSuppress && window.__vwmsVinTapSuppress(5000, 0);",
@@ -989,11 +994,13 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 case "popupblocked":
                     self.showToast("入库确认弹窗内不自动填入，请选实际库位")
                 case "confirmed":
-                    self.showToast("已填入 \(value) 并点确认")
+                    self.showToast("操作成功：已填入 \(value) 并点确认", success: true)
+                case "searched+confirmed":
+                    self.showToast("操作成功：已填入 \(value)，已搜索并点确认", success: true)
                 case "searched":
-                    self.showToast("已填入 \(value) 并搜索")
+                    self.showToast("操作成功：已填入 \(value) 并搜索", success: true)
                 case "filled":
-                    self.showToast("已填入 \(value)")
+                    self.showToast("操作成功：已填入 \(value)", success: true)
                 case "superseded":
                     break // 已被下一辆扫码接管，提示由新一轮负责。
                 default:
@@ -2357,7 +2364,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         if HongXunCredentialStore.save(credential) {
             savedUsername = credential.username
             autoLoginClickCount = 0
-            showToast(isFirstSave ? "账号已保存，下次自动登录" : "已更新保存的账号密码")
+            showToast(isFirstSave ? "操作成功：账号已保存，下次自动登录" : "操作成功：已更新保存的账号密码", success: true)
         } else {
             showToast("账号保存失败，请在账号页检查")
         }
@@ -3441,14 +3448,21 @@ struct HongXunContentView: View, Equatable {
         }
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
-                Text(toast)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.78), in: Capsule())
-                    .padding(.bottom, 96)
-                    .transition(.opacity)
+                HStack(spacing: 6) {
+                    if model.toastIsSuccess {
+                        Image(systemName: "checkmark.circle.fill")
+                    }
+                    Text(toast).multilineTextAlignment(.center)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background((model.toastIsSuccess ? Color.green : Color.black).opacity(0.88), in: Capsule())
+                .padding(.horizontal, 24)
+                .padding(.bottom, 150)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }
         .overlay(alignment: .bottom) {
