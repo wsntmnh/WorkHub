@@ -172,6 +172,13 @@ struct WorkHubRootView: View {
     /// 不淡入），不对含 WKWebView 的整层做 3D 变换（每帧重合成
     /// 网页层是卡顿主因）；玻璃效果卡片/快捷条不变。
     @State private var enteringScale: CGFloat = 1
+    /// 卡片上浮（1.7.43，Animate UI 风格复刻，Ws 选第 3 个）：
+    /// 打开/切换时新软件 scale 0.88→1 + 下移 14pt 上浮到 0 +
+    /// 透明度 0.6→1，弹簧约 0.55 秒。只动 scale/offset/opacity
+    /// 合成变换，无 compositingGroup/大阴影/模糊滤镜，保留
+    /// 1.7.40 分帧挂载/延迟加载防闪退。
+    @State private var enteringOffsetY: CGFloat = 0
+    @State private var enteringOpacity: Double = 1
     /// 打开代次：延迟复位只认发起时的代次，期间右滑回主页再
     /// 打开别的软件时旧复位作废，不误改新一轮放大动画。
     @State private var openingGeneration = 0
@@ -292,8 +299,8 @@ struct WorkHubRootView: View {
             // 各闲置模块自身 opacity 亦为 0，双重保证不露白底）。
             // 进入软件/右滑时按 dragOffset 定位。
             .scaleEffect(enteringScale, anchor: .center)
-            .offset(x: model.dragOffset)
-            .opacity(model.activeApp == nil ? 0 : 1)
+            .offset(x: model.dragOffset, y: enteringOffsetY)
+            .opacity(model.activeApp == nil ? 0 : enteringOpacity)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
             // 不缩小不淡出；滑不够回弹恢复原样。整层不挂
             // shadow：旧版常驻阴影修饰器在放大/切换/右滑后
@@ -464,6 +471,8 @@ struct WorkHubRootView: View {
             var t = Transaction(); t.disablesAnimations = true
             withTransaction(t) {
                 if enteringScale != 1 { enteringScale = 1 }
+                if enteringOffsetY != 0 { enteringOffsetY = 0 }
+                if enteringOpacity != 1 { enteringOpacity = 1 }
                 cardFrom = current
                 cardTo = target
                 cardDirection = toIndex > fromIndex ? 1 : -1
@@ -482,7 +491,7 @@ struct WorkHubRootView: View {
                 // 线性外推不跳变；约 0.55 秒基本落定。
                 // 复位挂动画完成回调 + 1.2 秒兜底计时器，
                 // 复位幂等，先到者生效。
-                withAnimation(.spring(response: 0.52, dampingFraction: 0.88),
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.86),
                               completionCriteria: .logicallyComplete) {
                     cardPhase = 1
                 } completion: {
@@ -540,7 +549,9 @@ struct WorkHubRootView: View {
             }
             var t = Transaction(); t.disablesAnimations = true
             withTransaction(t) {
-                enteringScale = 0.70
+                enteringScale = 0.88
+                enteringOffsetY = 14
+                enteringOpacity = 0.6
             }
             model.activate(app.id)
             CardFrameWaiter.wait(frames: 2) {
@@ -552,9 +563,11 @@ struct WorkHubRootView: View {
                 }
                 // 复位挂动画完成回调 + 1.2 秒兜底计时器防
                 // isOpening 卡死、快捷条不回来；复位幂等。
-                withAnimation(.spring(response: 0.65, dampingFraction: 0.84),
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.86),
                               completionCriteria: .logicallyComplete) {
                     enteringScale = 1
+                    enteringOffsetY = 0
+                    enteringOpacity = 1
                 } completion: {
                     finishOpening(generation: generation)
                 }
@@ -571,6 +584,8 @@ struct WorkHubRootView: View {
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) {
             enteringScale = 1
+            enteringOffsetY = 0
+            enteringOpacity = 1
             isOpening = false
         }
     }
@@ -1088,21 +1103,22 @@ private struct CardFaceModifier: ViewModifier, Animatable {
     }
 
     func body(content: Content) -> some View {
-        let width = UIScreen.main.bounds.width
         var scale: CGFloat = 1
-        var offsetX: CGFloat = 0
+        var offsetY: CGFloat = 0
         var opacity = idleOpacity
         switch role {
         case .idle:
             break
         case .from:
-            scale = 1 - 0.16 * phase
-            offsetX = -direction * width * 0.58 * phase
-            opacity = 1
+            // 旧卡：缩小 + 上移 + 淡出，退到后层
+            scale = 1 - 0.06 * phase
+            offsetY = -8 * phase
+            opacity = 1 - 0.4 * Double(phase)
         case .to:
+            // 新卡上浮：scale 0.88→1、下移 14pt→0、透明度 0.6→1
             scale = 0.88 + 0.12 * phase
-            offsetX = direction * width * 0.96 * (1 - phase)
-            opacity = 1
+            offsetY = 14 * (1 - phase)
+            opacity = 0.6 + 0.4 * Double(phase)
         }
         // 圆角量化到整数 pt：半径每帧微变会让图层反复
         // 重算裁剪，量化后只在整数变化时更新，视觉无差。
@@ -1114,7 +1130,7 @@ private struct CardFaceModifier: ViewModifier, Animatable {
             .cornerRadius(radius)
             .scaleEffect(scale, anchor: .center)
             .opacity(opacity)
-            .offset(x: offsetX)
+            .offset(y: offsetY)
     }
 }
 
