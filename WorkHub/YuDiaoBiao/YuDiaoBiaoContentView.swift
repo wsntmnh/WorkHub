@@ -562,7 +562,9 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         // 默认手机版 UA（不设置 customUserAgent），打开就直接进手机版。
         // 以前没登录会自动切电脑版扫码，现在不自动切了：要登录就
         // 点底栏“电脑版”过去扫，登录完再点“手机版”回来。
-        loadDocument()
+        // 1.7.40 分帧打开：挂载时不 load，等根视图激活本模块
+        // 发 tabChanged 后再 load（见 hubTabChanged），避免点击
+        // 同帧建 WKWebView + 首次 load 内存峰值闪退。
         // 键盘弹起/收起：编辑格子时网页顶栏放回 0，不然顶上的
         // 确定/撤回点不着；键盘收了再贴回调好的上移量。
         NotificationCenter.default.addObserver(
@@ -584,6 +586,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     }
 
     private var isModuleActive = false
+    private var didStartInitialLoad = false
     /// 本次切入时刻：切入后 0.7 秒内轮询先跳过，让切换
     /// 动画独占主线程（登录检测晚一轮无影响）。
     private var moduleActivatedAt = Date.distantPast
@@ -595,7 +598,20 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         isModuleActive = active
         guard isModuleActive else { return }
         moduleActivatedAt = Date()
-        refreshAppearance()
+        if !didStartInitialLoad {
+            // 首次激活才 load，且错开一帧；此时页面还没内容，
+            // 不做 refreshAppearance 的同步布局/JS 重绘。
+            didStartInitialLoad = true
+            DispatchQueue.main.async { [weak self] in
+                self?.loadDocument()
+            }
+            return
+        }
+        // 再进入重绘错开一帧，不与激活帧的其它监听同帧同步跑
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isModuleActive else { return }
+            self.refreshAppearance()
+        }
     }
 
     /// 再进入时强制浅色并触发重绘，不 reload 页面。
@@ -629,6 +645,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     }
 
     func loadDocument() {
+        didStartInitialLoad = true
         errorMessage = nil
         isLoading = true
         webView.load(URLRequest(url: documentURL))
