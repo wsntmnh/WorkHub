@@ -50,6 +50,10 @@ final class HubModel: ObservableObject {
     /// 窗口化模式（1.7.43）：开时左边缘右滑回主页停用（窗口用
     /// 标题栏关闭/最大化操作），关时恢复原全屏手势。
     @Published var windowMode = false
+    /// 多任务形态（1.7.47）：开时左边缘右滑不回主页，改唤出
+    /// 左侧缩略图栏 + 主窗口缩小圆角；点模块切换并恢复全屏。
+    @Published var multitaskMode = false
+    @Published var railShown = false
     /// 状态栏/Home 指示条安全区（扫码页 ignoresSafeArea 会让容器
     /// 安全区失效，故从窗口读取真实值）。
     @Published var topInset: CGFloat = 54
@@ -250,10 +254,10 @@ struct WorkHubRootView: View {
             homeView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: multitaskEnabled ? 24 : 0))
-                .padding(.leading, multitaskEnabled ? 68 : 0)
-                .padding(.trailing, multitaskEnabled ? 8 : 0)
-                .padding(.vertical, multitaskEnabled ? 8 : 0)
+                .clipShape(RoundedRectangle(cornerRadius: model.railShown ? 24 : 0))
+                .padding(.leading, model.railShown ? 68 : 0)
+                .padding(.trailing, model.railShown ? 8 : 0)
+                .padding(.vertical, model.railShown ? 8 : 0)
                 // 软件全屏盖住时主页不参与合成；只在右滑露出时
                 // 恢复作背景。打开放大期间主页保持隐藏（白底），
                 // 主页卡片阴影不透出、不衬边。
@@ -310,11 +314,11 @@ struct WorkHubRootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(multitaskEnabled ? Color.white : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: multitaskEnabled ? 24 : 0))
-            .padding(.leading, multitaskEnabled ? 68 : 0)
-            .padding(.trailing, multitaskEnabled ? 8 : 0)
-            .padding(.vertical, multitaskEnabled ? 8 : 0)
+            .background(model.railShown ? Color.white : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: model.railShown ? 24 : 0))
+            .padding(.leading, model.railShown ? 68 : 0)
+            .padding(.trailing, model.railShown ? 8 : 0)
+            .padding(.vertical, model.railShown ? 8 : 0)
             // 主页状态下软件层整层透明隐藏（保留各模块 @StateObject
             // 与 WebView 登录态，只是不显示、不拦截）。旧版
             // offset(10000) 把四个全屏层平移到屏外极远处，合成器
@@ -338,7 +342,7 @@ struct WorkHubRootView: View {
             // 透明度与命中，不拆装：旧版条件插入/移除会在切换
             // 首尾各拆建一次毛玻璃层并触发 onDisappear 状态重置，
             // 与卡片动画抢同一帧。回主页才真正移除。
-            if let active = model.activeApp, !windowEnabled, !multitaskEnabled {
+            if let active = model.activeApp, !windowEnabled, !model.railShown {
                 let switcherShown = model.dragOffset == 0 && !isOpening && !model.isSwitching
                 SideSwitcherView(active: active, apps: apps, model: model,
                                  onSwitch: { switchWithCards(to: $0) })
@@ -348,8 +352,16 @@ struct WorkHubRootView: View {
                     .zIndex(9)
             }
 
-            if multitaskEnabled {
-                multitaskRail.zIndex(8)
+            if multitaskEnabled && model.railShown {
+                // 点主窗口任意处收起栏、恢复全屏（不切换模块）
+                Color.clear
+                    .contentShape(Rectangle())
+                    .padding(.leading, 68)
+                    .onTapGesture { model.railShown = false }
+                    .zIndex(7)
+                multitaskRail
+                    .transition(.move(edge: .leading))
+                    .zIndex(8)
             }
 
             if showSplash {
@@ -361,16 +373,20 @@ struct WorkHubRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .background(multitaskEnabled ? Color(red: 0.11, green: 0.14, blue: 0.20) : Color.white)
+        .background(model.railShown ? Color(red: 0.11, green: 0.14, blue: 0.20) : Color.white)
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: model.railShown)
         .preferredColorScheme(model.activeApp == 1 ? nil : .light)
         .onAppear {
             model.windowMode = windowEnabled
+            model.multitaskMode = multitaskEnabled
             applyWindowStyle(); installEdgePan()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 withAnimation(.easeOut(duration: 0.35)) { showSplash = false }
             }
         }
         .onChange(of: multitaskEnabled) { _, enabled in
+            model.multitaskMode = enabled
+            if !enabled { model.railShown = false }
             if enabled, windowEnabled { windowEnabled = false }
             enteringScale = 1; enteringOffsetY = 0; enteringOpacity = 1
             if model.dragOffset != 0 { model.dragOffset = 0 }
@@ -737,11 +753,14 @@ struct WorkHubRootView: View {
         VStack(spacing: 10) {
             railThumb(title: "主页", icon: "house.fill", color: .gray,
                       selected: model.activeApp == nil) {
+                model.railShown = false
                 if model.activeApp != nil { model.goHome() }
             }
             ForEach(orderedApps) { app in
                 railThumb(title: app.title, icon: app.icon, color: app.color,
                           selected: model.activeApp == app.id) {
+                    // 点软件：栏收起、恢复正常大小全屏，再切换
+                    model.railShown = false
                     if model.activeApp == nil { openWithZoom(app) }
                     else if model.activeApp != app.id { switchWithCards(to: app.id) }
                 }
@@ -984,7 +1003,7 @@ struct WorkHubRootView: View {
                 Section {
                     Toggle("多任务形态", isOn: $multitaskEnabled)
                 } footer: {
-                    Text("默认关闭。打开后左侧竖排四模块缩略图栏，点切换，主窗口大圆角卡片（无底部 Dock）；关掉恢复原样。与窗口化模式互斥。")
+                    Text("默认关闭。打开后在软件里往右滑显示左边缩略图栏、主窗口缩小圆角，点软件切换并恢复全屏正常大小（无底部 Dock，不常驻占宽）；关掉恢复原样。与窗口化模式互斥。")
                 }
                 Section {
                     Toggle("上汽检测提示", isOn: $vwmsDiagEnabled)
@@ -1459,6 +1478,34 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
 
     @objc func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
         guard let model, model.activeApp != nil, !model.isSwitching, !model.windowMode else { return }
+        if model.multitaskMode {
+            // 多任务形态：右滑唤出左边缩略图栏 + 主窗口缩小圆角，
+            // 不回主页；滑不够收起回弹。点模块后栏收起恢复全屏。
+            let dx = pan.translation(in: pan.view).x
+            switch pan.state {
+            case .began:
+                model.dismissKeyboard()
+            case .changed:
+                if dx > 36, !model.railShown {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                        model.railShown = true
+                    }
+                }
+            case .ended:
+                if dx <= 60, pan.velocity(in: pan.view).x <= 500 {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                        model.railShown = false
+                    }
+                } else {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            case .cancelled, .failed:
+                break
+            default:
+                break
+            }
+            return
+        }
         let width = pan.view?.bounds.width ?? 390
         let dx = pan.translation(in: pan.view).x
         switch pan.state {
