@@ -406,6 +406,29 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             return true;
           }
           var allDocs = docs(document, []);
+          // 入库确认弹窗守卫（1.7.44，只改鸿讯）：弹窗可见时
+          // （入库确认+实际库位+确认入库同屏）禁止再填 VIN、
+          // 禁止自动搜索/点确认，只让选库位+手动确认入库；
+          // 弹窗外入库任务页原自动填+搜索不变。
+          function isInboundConfirmPopupOpen(){
+            var hasTitle=false, hasLoc=false, hasBtn=false;
+            for (var d=0; d<allDocs.length; d++) {
+              var els=allDocs[d].querySelectorAll('div, span, p, button, a, uni-button, label');
+              for (var i=0;i<els.length;i++) {
+                var t=((els[i].innerText||els[i].textContent||'')+'').replace(/\\s+/g,'');
+                if (t!=='入库确认' && t!=='实际库位' && t!=='确认入库') continue;
+                var r=els[i].getBoundingClientRect();
+                if (r.width<=0||r.height<=0) continue;
+                var st=els[i].ownerDocument.defaultView.getComputedStyle(els[i]);
+                if (st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+                if (t==='入库确认') hasTitle=true;
+                if (t==='实际库位') hasLoc=true;
+                if (t==='确认入库') hasBtn=true;
+              }
+            }
+            return hasTitle && hasLoc && hasBtn;
+          }
+          if (isInboundConfirmPopupOpen()) return 'popupblocked';
           function hintText(node){
             if (!node || !node.getAttribute) return '';
             var t = '';
@@ -902,6 +925,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 && Date.now() - (window.__vwmsLastSearchAt || 0) < 2500)) {
             await sleep(150);
             if (window.__vwmsFillToken !== myFillToken) return 'superseded';
+            if (isInboundConfirmPopupOpen()) return 'popup';
             if (location.href === startHref && normVal(target.value || target.textContent) === normVal(v)) {
               var sBtn = findSearchButton();
               if (sBtn) {
@@ -924,6 +948,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           var waited = 0;
           while (waited <= 3000) {
             if (window.__vwmsFillToken !== myFillToken) return 'superseded';
+            if (isInboundConfirmPopupOpen()) return 'popup';
             if (location.href !== startHref) return searched ? 'searched' : 'filled';
             var btn = newConfirmButton();
             if (btn) {
@@ -959,6 +984,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                         completionHandler: nil)
                 }
                 switch code {
+                case "popup":
+                    break // 入库确认弹窗已开：不再提示已填入并搜索，选库位手动确认。
+                case "popupblocked":
+                    self.showToast("入库确认弹窗内不自动填入，请选实际库位")
                 case "confirmed":
                     self.showToast("已填入 \(value) 并点确认")
                 case "searched":
@@ -1045,6 +1074,25 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               Date.now() + Math.max(0, hard));
             clearAwaiting();
           };
+          // 入库确认弹窗守卫（1.7.44，只改鸿讯）：弹窗可见时
+          // 点按全部透传（选实际库位/手动确认入库/关闭），
+          // 不开扫码、不左填 VIN、不自动搜索/确认。
+          function isInboundConfirmPopupOpenTap(){
+            var hasTitle=false, hasLoc=false, hasBtn=false;
+            var els=document.querySelectorAll('div, span, p, button, a, uni-button, label');
+            for (var i=0;i<els.length;i++) {
+              var t=((els[i].innerText||els[i].textContent||'')+'').replace(/\\s+/g,'');
+              if (t!=='入库确认' && t!=='实际库位' && t!=='确认入库') continue;
+              var r=els[i].getBoundingClientRect();
+              if (r.width<=0||r.height<=0) continue;
+              var st=window.getComputedStyle(els[i]);
+              if (st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+              if (t==='入库确认') hasTitle=true;
+              if (t==='实际库位') hasLoc=true;
+              if (t==='确认入库') hasBtn=true;
+            }
+            return hasTitle && hasLoc && hasBtn;
+          }
           function vinHintText(node){
             if (!node || !node.getAttribute) return '';
             var t = '';
@@ -1475,6 +1523,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 提交/保存/确认按钮），同框同 VIN 2.5 秒内只搜一次，
           // 与扫码回填共用 window 去重登记，防两路重复搜索。
           function scheduleSearchAfterFill(inp, v){
+            if (isInboundConfirmPopupOpenTap()) return;
             if (window.__vwmsLastSearchEl === inp
                 && window.__vwmsLastSearchVin === v
                 && Date.now() - (window.__vwmsLastSearchAt || 0) < 2500) return;
@@ -1508,6 +1557,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             function pollNewConfirm(){
               var waited = 0;
               var timer = setInterval(function(){
+                if (isInboundConfirmPopupOpenTap()) { clearInterval(timer); return; }
                 waited += 60;
                 if (waited > 3000 || location.href !== href0) { clearInterval(timer); return; }
                 var now = visibleConfirmsTap();
@@ -1652,6 +1702,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               try { if (oldIM === null) inp.removeAttribute('inputmode'); else inp.setAttribute('inputmode', oldIM); } catch(err) {}
             }
             setTimeout(function(){
+              if (isInboundConfirmPopupOpenTap()) return;
               if (location.href !== href0) return;
               if (normVal(inp.value) !== normVal(v)) return;
               if (window.__vwmsLastSearchEl === inp
@@ -1716,6 +1767,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // insertText），成功另登记去重。程序聚焦打标记，软抑制
           // focusin 拦截不误伤本次填入自己的 focus。
           function fillInto(inp, v){
+            if (isInboundConfirmPopupOpenTap()) return false;
             window.__vwmsLastFillAttemptAt = Date.now();
             window.__vwmsLastFillAttemptVin = v;
             window.__vwmsLastFillAttemptEl = inp;
@@ -1786,6 +1838,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             return false;
           }
           function handle(target, e){
+            if (isInboundConfirmPopupOpenTap()) return false;
             if (!window.__vwmsVinTapScanEnabled) { diag('点框判定：扫码开关关'); return false; }
             // touchstart/touchend 没有 clientX，坐标在 touches 里，
             // 不取出来左边点按会被误判成红框区激活扫码。
