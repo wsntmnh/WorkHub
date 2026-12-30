@@ -830,6 +830,18 @@ struct ScannerContentView: View {
     /// 否则同一辆还在框内会立刻再触发去重提示），约 1.2 秒后安全解锁连扫；
     /// 弹层开着时不解锁，弹层关闭走 resumeScanningIfSafe 时再解锁。
     private func showCopyToast(_ message: String, unlockAfter: Bool) {
+        // 1.7.46：成功提示关闭，只留失败/重复警告；解锁逻辑照常。
+        if !message.contains("失败") && !message.contains("未重复") && !message.contains("未拍成") {
+            if unlockAfter {
+                copyUnlockGeneration += 1
+                let unlockGeneration = copyUnlockGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    guard copyUnlockGeneration == unlockGeneration else { return }
+                    resumeScanningIfSafe()
+                }
+            }
+            return
+        }
         copyToastGeneration += 1
         let toastGeneration = copyToastGeneration
         withAnimation { copyToastMessage = message }
