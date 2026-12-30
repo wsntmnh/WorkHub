@@ -437,7 +437,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                   && /(picker|dropdown|cascader|data-select|uni-select|combobox)/.test(cls)) return true;
               if (hintText(cur).indexOf('请选择') >= 0) return true;
               var txt = (r && r.height > 0 && r.height <= 90)
-                ? ((cur.innerText || cur.textContent || '') + '').replace(/\s+/g, '') : '';
+                ? ((cur.innerText || cur.textContent || '') + '').replace(/\\s+/g, '') : '';
               if (txt.length > 0 && txt.length <= 30 && txt.indexOf('请选择') >= 0) return true;
               cur = cur.parentElement;
             }
@@ -1077,7 +1077,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                   && /(picker|dropdown|cascader|data-select|uni-select|combobox)/.test(cls)) return true;
               if (vinHintText(cur).indexOf('请选择') >= 0) return true;
               var txt = (r && r.height > 0 && r.height <= 90)
-                ? ((cur.innerText || cur.textContent || '') + '').replace(/\s+/g, '') : '';
+                ? ((cur.innerText || cur.textContent || '') + '').replace(/\\s+/g, '') : '';
               if (txt.length > 0 && txt.length <= 30 && txt.indexOf('请选择') >= 0) return true;
               cur = cur.parentElement;
             }
