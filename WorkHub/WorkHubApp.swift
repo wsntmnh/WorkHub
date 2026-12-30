@@ -47,12 +47,10 @@ final class HubModel: ObservableObject {
     /// 右侧快捷条切换多任务卡片转场进行中：期间隐藏快捷条、屏蔽左边缘
     /// 右滑与各软件层点按，动画结束复位，防中途手势叠加错位。
     @Published var isSwitching = false
-    /// 窗口化模式（1.7.43）：开时左边缘右滑回主页停用（窗口用
-    /// 标题栏关闭/最大化操作），关时恢复原全屏手势。
-    @Published var windowMode = false
-    /// 多任务形态（1.7.47）：开时左边缘右滑不回主页，改唤出
-    /// 左侧缩略图栏 + 主窗口缩小圆角；点模块切换并恢复全屏。
-    @Published var multitaskMode = false
+    /// 多任务形态（1.7.47，1.7.48 起默认打开）：开时左边缘右滑
+    /// 不回主页，改唤出左侧缩略图栏 + 主窗口缩小圆角；点模块
+    /// 切换并恢复全屏。窗口化模式已删除（1.7.48）。
+    @Published var multitaskMode = true
     @Published var railShown = false
     /// 状态栏/Home 指示条安全区（扫码页 ignoresSafeArea 会让容器
     /// 安全区失效，故从窗口读取真实值）。
@@ -171,25 +169,13 @@ struct WorkHubRootView: View {
     @State private var showingHomeSettings = false
     @AppStorage("vwms.diag.enabled") private var vwmsDiagEnabled = false
     @AppStorage("hongxun.diag.enabled") private var hongxunDiagEnabled = false
-    /// 窗口化模式（1.7.43，MilkyWay 风格自研，不装插件）：主页
-    /// 设置开关，默认关。开后四模块小窗口（拖标题栏移动、右下角
-    /// 缩放、点窗口置前、标题栏关闭/最大化回全屏），主页在底下
-    /// 可点开其它窗口；关开关恢复原全屏。窗口只改 frame/offset/
-    /// clip，模块常驻不重建，扫码/填 VIN/自动确认规则不变；
-    /// 相机只在聚焦窗口激活（activeApp），非聚焦窗口不跑分析。
-    @AppStorage("workhub.window.enabled") private var windowEnabled = false
-    /// 多任务形态（1.7.47）：主页设置开关，默认关。开后只做左边：
-    /// 左侧竖排四模块缩略图栏点切换，主窗口大圆角卡片；底部
-    /// Dock 不要。关恢复原样。与窗口化互斥（开一个关另一个）。
-    @AppStorage("workhub.multitask.enabled") private var multitaskEnabled = false
-    @State private var winOrigin: [Int: CGPoint] = [:]
-    @State private var winSize: [Int: CGSize] = [:]
-    @State private var winZ: [Int: Int] = [:]
-    @State private var winZTop = 0
-    @State private var winClosed: Set<Int> = []
-    @State private var winMaximized: Set<Int> = []
-    @State private var winDragBase: [Int: CGPoint] = [:]
-    @State private var winResizeBase: [Int: CGSize] = [:]
+    /// 多任务形态（1.7.47，1.7.48 起默认打开）：主页设置开关。
+    /// 开后只做左边：左侧竖排四模块缩略图栏点切换，主窗口大
+    /// 圆角卡片；底部 Dock 不要。关恢复原样（右滑回主页）。
+    /// 用新键 v2：旧版默认关时存下的 false 不再沿用，升级后
+    /// 直接默认打开；之后手动关掉会按新键记住。窗口化模式
+    /// （开关+小窗口代码）已于 1.7.48 全部删除。
+    @AppStorage("workhub.multitask.enabled.v2") private var multitaskEnabled = true
     /// 打开软件展开动画进行中：期间快捷条暂不出现、重复点按
     /// 忽略；动画结束精确复位。主页在展开期间不露出，避免主页
     /// 卡片阴影透过/衬在放大中的软件层边缘形成阴影残留。
@@ -261,8 +247,8 @@ struct WorkHubRootView: View {
                 // 软件全屏盖住时主页不参与合成；只在右滑露出时
                 // 恢复作背景。打开放大期间主页保持隐藏（白底），
                 // 主页卡片阴影不透出、不衬边。
-                .opacity(windowEnabled || model.activeApp == nil || model.dragOffset > 0 ? 1 : 0)
-                .allowsHitTesting(windowEnabled || (model.activeApp == nil && !isOpening))
+                .opacity(model.activeApp == nil || model.dragOffset > 0 ? 1 : 0)
+                .allowsHitTesting(model.activeApp == nil && !isOpening)
                 .accessibilityHidden(model.activeApp != nil)
 
             ZStack {
@@ -271,46 +257,42 @@ struct WorkHubRootView: View {
                     // 重算常驻模块 body，模块内部状态变化照常更新
                     VWMSContentView()
                         .equatable()
-                        .padding(.top, windowEnabled ? 38 : contentTop)
-                        .padding(.bottom, windowEnabled ? 0 : model.bottomInset)
+                        .padding(.top, contentTop)
+                        .padding(.bottom, model.bottomInset)
                         .modifier(cardFace(for: 0))
-                        .modifier(windowFace(for: 0))
                         .zIndex(cardZIndex(for: 0))
-                        .allowsHitTesting(windowEnabled ? !winClosed.contains(0) : (model.activeApp == 0 && !model.isSwitching))
-                        .accessibilityHidden(windowEnabled ? winClosed.contains(0) : model.activeApp != 0)
+                        .allowsHitTesting(model.activeApp == 0 && !model.isSwitching)
+                        .accessibilityHidden(model.activeApp != 0)
                 }
                 if model.visited.contains(1) {
                     ScannerRootView(topInset: model.topInset,
                                     isActive: model.activeApp == 1)
                         .equatable()
-                        .padding(.top, windowEnabled ? 38 : 0)
+                        .padding(.top, 0)
                         .modifier(cardFace(for: 1))
-                        .modifier(windowFace(for: 1))
                         .zIndex(cardZIndex(for: 1))
-                        .allowsHitTesting(windowEnabled ? !winClosed.contains(1) : (model.activeApp == 1 && !model.isSwitching))
-                        .accessibilityHidden(windowEnabled ? winClosed.contains(1) : model.activeApp != 1)
+                        .allowsHitTesting(model.activeApp == 1 && !model.isSwitching)
+                        .accessibilityHidden(model.activeApp != 1)
                 }
                 if model.visited.contains(2) {
                     YuDiaoBiaoContentView()
                         .equatable()
-                        .padding(.top, windowEnabled ? 38 : contentTop)
-                        .padding(.bottom, windowEnabled ? 0 : model.bottomInset)
+                        .padding(.top, contentTop)
+                        .padding(.bottom, model.bottomInset)
                         .modifier(cardFace(for: 2))
-                        .modifier(windowFace(for: 2))
                         .zIndex(cardZIndex(for: 2))
-                        .allowsHitTesting(windowEnabled ? !winClosed.contains(2) : (model.activeApp == 2 && !model.isSwitching))
-                        .accessibilityHidden(windowEnabled ? winClosed.contains(2) : model.activeApp != 2)
+                        .allowsHitTesting(model.activeApp == 2 && !model.isSwitching)
+                        .accessibilityHidden(model.activeApp != 2)
                 }
                 if model.visited.contains(3) {
                     HongXunContentView()
                         .equatable()
-                        .padding(.top, windowEnabled ? 38 : max(model.topInset - 12, 44))
-                        .padding(.bottom, windowEnabled ? 0 : model.bottomInset)
+                        .padding(.top, max(model.topInset - 12, 44))
+                        .padding(.bottom, model.bottomInset)
                         .modifier(cardFace(for: 3))
-                        .modifier(windowFace(for: 3))
                         .zIndex(cardZIndex(for: 3))
-                        .allowsHitTesting(windowEnabled ? !winClosed.contains(3) : (model.activeApp == 3 && !model.isSwitching))
-                        .accessibilityHidden(windowEnabled ? winClosed.contains(3) : model.activeApp != 3)
+                        .allowsHitTesting(model.activeApp == 3 && !model.isSwitching)
+                        .accessibilityHidden(model.activeApp != 3)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -328,12 +310,12 @@ struct WorkHubRootView: View {
             // 进入软件/右滑时按 dragOffset 定位。
             .scaleEffect(enteringScale, anchor: .center)
             .offset(x: model.dragOffset, y: enteringOffsetY)
-            .opacity(windowEnabled ? 1 : (model.activeApp == nil ? 0 : enteringOpacity))
+            .opacity(model.activeApp == nil ? 0 : enteringOpacity)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
             // 不缩小不淡出；滑不够回弹恢复原样。整层不挂
             // shadow：旧版常驻阴影修饰器在放大/切换/右滑后
             // 会留下阴影残留与黑边，现已删除。
-            .allowsHitTesting(windowEnabled || model.activeApp != nil)
+            .allowsHitTesting(model.activeApp != nil)
             // 常驻保证：四个模块首次进入后视图与 @StateObject 模型
             // 一直留在层级里（只改透明度/位移），主程序不退出时
             // 右滑回主页再进入保持原操作界面，不刷新不重置。
@@ -342,7 +324,7 @@ struct WorkHubRootView: View {
             // 透明度与命中，不拆装：旧版条件插入/移除会在切换
             // 首尾各拆建一次毛玻璃层并触发 onDisappear 状态重置，
             // 与卡片动画抢同一帧。回主页才真正移除。
-            if let active = model.activeApp, !windowEnabled, !model.railShown {
+            if let active = model.activeApp, !model.railShown {
                 let switcherShown = model.dragOffset == 0 && !isOpening && !model.isSwitching
                 SideSwitcherView(active: active, apps: apps, model: model,
                                  onSwitch: { switchWithCards(to: $0) })
@@ -377,7 +359,6 @@ struct WorkHubRootView: View {
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: model.railShown)
         .preferredColorScheme(model.activeApp == 1 ? nil : .light)
         .onAppear {
-            model.windowMode = windowEnabled
             model.multitaskMode = multitaskEnabled
             applyWindowStyle(); installEdgePan()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
@@ -387,21 +368,8 @@ struct WorkHubRootView: View {
         .onChange(of: multitaskEnabled) { _, enabled in
             model.multitaskMode = enabled
             if !enabled { model.railShown = false }
-            if enabled, windowEnabled { windowEnabled = false }
             enteringScale = 1; enteringOffsetY = 0; enteringOpacity = 1
             if model.dragOffset != 0 { model.dragOffset = 0 }
-        }
-        .onChange(of: windowEnabled) { _, enabled in
-            if enabled, multitaskEnabled { multitaskEnabled = false }
-            model.windowMode = enabled
-            enteringScale = 1; enteringOffsetY = 0; enteringOpacity = 1
-            if model.dragOffset != 0 { model.dragOffset = 0 }
-            if enabled {
-                for id in model.visited { ensureWindow(id) }
-                if let active = model.activeApp { focusWindow(active) }
-            } else {
-                winClosed.removeAll(); winMaximized.removeAll()
-            }
         }
         .onChange(of: model.activeApp) { oldValue, newValue in
             if newValue == nil { model.dismissKeyboard() }
@@ -485,91 +453,14 @@ struct WorkHubRootView: View {
             role: role,
             direction: cardDirection,
             phase: role == .idle ? 0 : cardPhase,
-            idleOpacity: windowEnabled ? (winClosed.contains(id) ? 0 : 1) : (model.activeApp == id ? 1 : 0))
+            idleOpacity: model.activeApp == id ? 1 : 0)
     }
 
     /// 叠放层次：新卡在旧卡之上滑入放大，旧卡退后层变暗。
     private func cardZIndex(for id: Int) -> Double {
-        if windowEnabled { return Double(winZ[id] ?? 0) }
         if id == cardTo { return 2 }
         if id == cardFrom { return 1 }
         return 0
-    }
-
-    // MARK: 窗口化（1.7.43）
-
-    private func ensureWindow(_ id: Int) {
-        let screen = UIScreen.main.bounds.size
-        if winSize[id] == nil {
-            winSize[id] = CGSize(width: max(screen.width - 56, 260),
-                                 height: screen.height * 0.62)
-        }
-        if winOrigin[id] == nil {
-            winOrigin[id] = CGPoint(x: 16 + CGFloat(id) * 14,
-                                    y: 72 + CGFloat(id) * 22)
-        }
-        if winZ[id] == nil { winZTop += 1; winZ[id] = winZTop }
-    }
-
-    private func focusWindow(_ id: Int) {
-        guard windowEnabled else { return }
-        ensureWindow(id)
-        if winZ[id] != winZTop { winZTop += 1; winZ[id] = winZTop }
-        if model.activeApp != id { model.activate(id) }
-    }
-
-    private func closeWindow(_ id: Int) {
-        // 关闭只藏窗口，模块常驻不拆、登录态保留，主页点卡片重开
-        winClosed.insert(id)
-        winMaximized.remove(id)
-        if model.activeApp == id {
-            let next = model.visited.filter { !winClosed.contains($0) }
-                .max { (winZ[$0] ?? 0) < (winZ[$1] ?? 0) }
-            if let next { model.activate(next) } else { model.goHome() }
-        }
-    }
-
-    private func windowFace(for id: Int) -> WindowFaceModifier {
-        let screen = UIScreen.main.bounds.size
-        let app = apps.first { $0.id == id } ?? apps[0]
-        let maximized = winMaximized.contains(id)
-        let size = !windowEnabled || maximized
-            ? screen : (winSize[id] ?? CGSize(width: screen.width - 56,
-                                              height: screen.height * 0.62))
-        let origin = !windowEnabled || maximized
-            ? CGPoint.zero
-            : (winOrigin[id] ?? CGPoint(x: 16 + CGFloat(id) * 14,
-                                        y: 72 + CGFloat(id) * 22))
-        return WindowFaceModifier(
-            enabled: windowEnabled, title: app.title, icon: app.icon,
-            color: app.color, focused: model.activeApp == id,
-            maximized: maximized, origin: origin, size: size,
-            onFocus: { focusWindow(id) },
-            onClose: { closeWindow(id) },
-            onMaximize: {
-                focusWindow(id)
-                if winMaximized.contains(id) { winMaximized.remove(id) }
-                else { winMaximized.insert(id) }
-            },
-            onDrag: { translation, ended in
-                guard windowEnabled, !winMaximized.contains(id) else { return }
-                if winDragBase[id] == nil { winDragBase[id] = winOrigin[id] ?? origin }
-                let base = winDragBase[id] ?? origin
-                let w = (winSize[id] ?? size).width
-                winOrigin[id] = CGPoint(
-                    x: min(max(base.x + translation.width, -w + 90), screen.width - 90),
-                    y: min(max(base.y + translation.height, 44), screen.height - 70))
-                if ended { winDragBase[id] = nil }
-            },
-            onResize: { translation, ended in
-                guard windowEnabled, !winMaximized.contains(id) else { return }
-                if winResizeBase[id] == nil { winResizeBase[id] = winSize[id] ?? size }
-                let base = winResizeBase[id] ?? size
-                winSize[id] = CGSize(
-                    width: min(max(base.width + translation.width, 240), screen.width),
-                    height: min(max(base.height + translation.height, 320), screen.height - 60))
-                if ended { winResizeBase[id] = nil }
-            })
     }
 
     /// 右侧快捷按钮切换软件：iOS 多任务卡片转场——旧卡
@@ -665,25 +556,7 @@ struct WorkHubRootView: View {
     /// 常驻与登录态不变。展开中重复点按忽略，防状态错乱；
     /// 结束无动画精确复位 scale=1，不留缩放残边。
     private func openWithZoom(_ app: HubApp) {
-        guard !isOpening, windowEnabled || model.activeApp == nil else { return }
-        if windowEnabled {
-            // 窗口化打开：分帧挂载后激活置前（保留 1.7.40 防闪退），
-            // 不走全屏上浮变换，窗口本身即小窗形态
-            isOpening = true
-            openingGeneration += 1
-            let generation = openingGeneration
-            let firstVisit = !model.visited.contains(app.id)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            model.mount(app.id)
-            winClosed.remove(app.id)
-            ensureWindow(app.id)
-            CardFrameWaiter.wait(frames: firstVisit ? 2 : 1) {
-                guard openingGeneration == generation else { return }
-                focusWindow(app.id)
-                isOpening = false
-            }
-            return
-        }
+        guard !isOpening, model.activeApp == nil else { return }
         isOpening = true
         openingGeneration += 1
         let generation = openingGeneration
@@ -996,14 +869,9 @@ struct WorkHubRootView: View {
                     Text("锁定后主页卡片隐藏上移/下移排序按钮防误触；关掉锁定可调整四个软件顺序。")
                 }
                 Section {
-                    Toggle("窗口化模式", isOn: $windowEnabled)
-                } footer: {
-                    Text("默认关闭。打开后四个软件变小窗口：拖标题栏移动、右下角缩放、点窗口置前、标题栏关闭/最大化回全屏；关掉恢复原全屏。")
-                }
-                Section {
                     Toggle("多任务形态", isOn: $multitaskEnabled)
                 } footer: {
-                    Text("默认关闭。打开后在软件里往右滑显示左边缩略图栏、主窗口缩小圆角，点软件切换并恢复全屏正常大小（无底部 Dock，不常驻占宽）；关掉恢复原样。与窗口化模式互斥。")
+                    Text("默认打开。在软件里往右滑显示左边缩略图栏、主窗口缩小圆角，点软件切换并恢复全屏正常大小（无底部 Dock，不常驻占宽）；关掉恢复右滑回主页。")
                 }
                 Section {
                     Toggle("上汽检测提示", isOn: $vwmsDiagEnabled)
@@ -1353,92 +1221,6 @@ private struct CardFaceModifier: ViewModifier, Animatable {
     }
 }
 
-/// 窗口化外壳（1.7.43）：结构常驻不变（开/关窗口模式不重建
-/// 模块、不丢登录态），只改 frame/position/clip 与标题栏显隐。
-/// 全屏时 frame=整屏、标题栏透明不拦截，与原全屏一致；窗口时
-/// 圆角 16 + 细边框 + 小阴影，标题栏拖动、右下角缩放、点按置前。
-/// 无 compositingGroup/模糊滤镜，保留 1.7.40 防闪退。
-private struct WindowFaceModifier: ViewModifier {
-    var enabled: Bool
-    var title: String
-    var icon: String
-    var color: Color
-    var focused: Bool
-    var maximized: Bool
-    var origin: CGPoint
-    var size: CGSize
-    var onFocus: () -> Void
-    var onClose: () -> Void
-    var onMaximize: () -> Void
-    var onDrag: (CGSize, Bool) -> Void
-    var onResize: (CGSize, Bool) -> Void
-
-    func body(content: Content) -> some View {
-        content
-            .frame(width: size.width, height: size.height)
-            .overlay(alignment: .top) { titleBar }
-            .overlay(alignment: .bottomTrailing) { resizeHandle }
-            .clipShape(RoundedRectangle(cornerRadius: enabled && !maximized ? 16 : 0))
-            .overlay(
-                RoundedRectangle(cornerRadius: enabled && !maximized ? 16 : 0)
-                    .stroke(Color.black.opacity(enabled ? 0.18 : 0), lineWidth: 1))
-            .shadow(color: Color.black.opacity(enabled && !maximized ? 0.22 : 0),
-                    radius: enabled ? 12 : 0, x: 0, y: 4)
-            .position(x: origin.x + size.width / 2,
-                      y: origin.y + size.height / 2)
-            .simultaneousGesture(TapGesture().onEnded { onFocus() })
-    }
-
-    private var titleBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
-            Text(title)
-                .font(.system(size: 15, weight: .semibold))
-            Spacer()
-            Button { onMaximize() } label: {
-                Image(systemName: maximized
-                      ? "arrow.down.right.and.arrow.up.left"
-                      : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(width: 38, height: 38)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            Button { onClose() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
-                    .frame(width: 38, height: 38)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .foregroundStyle(.white)
-        .padding(.leading, 12)
-        .frame(height: 38)
-        .background(color.opacity(focused ? 0.96 : 0.72))
-        .opacity(enabled ? 1 : 0)
-        .allowsHitTesting(enabled)
-        .gesture(DragGesture(minimumDistance: 2)
-            .onChanged { onDrag($0.translation, false) }
-            .onEnded { onDrag($0.translation, true) })
-    }
-
-    private var resizeHandle: some View {
-        Image(systemName: "arrow.down.right")
-            .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(.white)
-            .frame(width: 38, height: 38)
-            .background(color.opacity(0.85), in: Circle())
-            .padding(6)
-            .opacity(enabled && !maximized ? 1 : 0)
-            .allowsHitTesting(enabled && !maximized)
-            .gesture(DragGesture(minimumDistance: 2)
-                .onChanged { onResize($0.translation, false) }
-                .onEnded { onResize($0.translation, true) })
-    }
-}
-
 /// 等 N 个显示帧再回调（CADisplayLink 一次性）：多任务卡片转场
 /// 启动前让起始帧/新模块首帧先提交栅格，避免首帧掉帧。
 /// 回调在主线程；等待期间状态由 generation 守卫作废。
@@ -1477,7 +1259,7 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     weak var model: HubModel?
 
     @objc func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
-        guard let model, model.activeApp != nil, !model.isSwitching, !model.windowMode else { return }
+        guard let model, model.activeApp != nil, !model.isSwitching else { return }
         if model.multitaskMode {
             // 多任务形态：右滑唤出左边缩略图栏 + 主窗口缩小圆角，
             // 不回主页；滑不够收起回弹。点模块后栏收起恢复全屏。
@@ -1547,7 +1329,7 @@ final class EdgePanTarget: NSObject, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        model?.activeApp != nil && model?.isSwitching == false && model?.windowMode == false
+        model?.activeApp != nil && model?.isSwitching == false
     }
 
     func gestureRecognizer(
