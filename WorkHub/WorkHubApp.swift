@@ -174,6 +174,10 @@ struct WorkHubRootView: View {
     /// clip，模块常驻不重建，扫码/填 VIN/自动确认规则不变；
     /// 相机只在聚焦窗口激活（activeApp），非聚焦窗口不跑分析。
     @AppStorage("workhub.window.enabled") private var windowEnabled = false
+    /// 多任务形态（1.7.47）：主页设置开关，默认关。开后只做左边：
+    /// 左侧竖排四模块缩略图栏点切换，主窗口大圆角卡片；底部
+    /// Dock 不要。关恢复原样。与窗口化互斥（开一个关另一个）。
+    @AppStorage("workhub.multitask.enabled") private var multitaskEnabled = false
     @State private var winOrigin: [Int: CGPoint] = [:]
     @State private var winSize: [Int: CGSize] = [:]
     @State private var winZ: [Int: Int] = [:]
@@ -246,6 +250,10 @@ struct WorkHubRootView: View {
             homeView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: multitaskEnabled ? 24 : 0))
+                .padding(.leading, multitaskEnabled ? 68 : 0)
+                .padding(.trailing, multitaskEnabled ? 8 : 0)
+                .padding(.vertical, multitaskEnabled ? 8 : 0)
                 // 软件全屏盖住时主页不参与合成；只在右滑露出时
                 // 恢复作背景。打开放大期间主页保持隐藏（白底），
                 // 主页卡片阴影不透出、不衬边。
@@ -302,6 +310,11 @@ struct WorkHubRootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(multitaskEnabled ? Color.white : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: multitaskEnabled ? 24 : 0))
+            .padding(.leading, multitaskEnabled ? 68 : 0)
+            .padding(.trailing, multitaskEnabled ? 8 : 0)
+            .padding(.vertical, multitaskEnabled ? 8 : 0)
             // 主页状态下软件层整层透明隐藏（保留各模块 @StateObject
             // 与 WebView 登录态，只是不显示、不拦截）。旧版
             // offset(10000) 把四个全屏层平移到屏外极远处，合成器
@@ -325,7 +338,7 @@ struct WorkHubRootView: View {
             // 透明度与命中，不拆装：旧版条件插入/移除会在切换
             // 首尾各拆建一次毛玻璃层并触发 onDisappear 状态重置，
             // 与卡片动画抢同一帧。回主页才真正移除。
-            if let active = model.activeApp, !windowEnabled {
+            if let active = model.activeApp, !windowEnabled, !multitaskEnabled {
                 let switcherShown = model.dragOffset == 0 && !isOpening && !model.isSwitching
                 SideSwitcherView(active: active, apps: apps, model: model,
                                  onSwitch: { switchWithCards(to: $0) })
@@ -333,6 +346,10 @@ struct WorkHubRootView: View {
                     .allowsHitTesting(switcherShown)
                     .accessibilityHidden(!switcherShown)
                     .zIndex(9)
+            }
+
+            if multitaskEnabled {
+                multitaskRail.zIndex(8)
             }
 
             if showSplash {
@@ -344,7 +361,7 @@ struct WorkHubRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .background(Color.white)
+        .background(multitaskEnabled ? Color(red: 0.11, green: 0.14, blue: 0.20) : Color.white)
         .preferredColorScheme(model.activeApp == 1 ? nil : .light)
         .onAppear {
             model.windowMode = windowEnabled
@@ -353,7 +370,13 @@ struct WorkHubRootView: View {
                 withAnimation(.easeOut(duration: 0.35)) { showSplash = false }
             }
         }
+        .onChange(of: multitaskEnabled) { _, enabled in
+            if enabled, windowEnabled { windowEnabled = false }
+            enteringScale = 1; enteringOffsetY = 0; enteringOpacity = 1
+            if model.dragOffset != 0 { model.dragOffset = 0 }
+        }
         .onChange(of: windowEnabled) { _, enabled in
+            if enabled, multitaskEnabled { multitaskEnabled = false }
             model.windowMode = enabled
             enteringScale = 1; enteringOffsetY = 0; enteringOpacity = 1
             if model.dragOffset != 0 { model.dragOffset = 0 }
@@ -708,6 +731,55 @@ struct WorkHubRootView: View {
         }
     }
 
+    /// 左侧多任务缩略图栏（1.7.47，只左边、无底部 Dock）：
+    /// 主页 + 四模块竖排缩略图，点切换；当前模块高亮描边。
+    private var multitaskRail: some View {
+        VStack(spacing: 10) {
+            railThumb(title: "主页", icon: "house.fill", color: .gray,
+                      selected: model.activeApp == nil) {
+                if model.activeApp != nil { model.goHome() }
+            }
+            ForEach(orderedApps) { app in
+                railThumb(title: app.title, icon: app.icon, color: app.color,
+                          selected: model.activeApp == app.id) {
+                    if model.activeApp == nil { openWithZoom(app) }
+                    else if model.activeApp != app.id { switchWithCards(to: app.id) }
+                }
+            }
+            Spacer()
+        }
+        .padding(.top, 54)
+        .padding(.horizontal, 6)
+        .frame(width: 60)
+        .frame(maxHeight: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func railThumb(title: String, icon: String, color: Color,
+                           selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(color.gradient, in: RoundedRectangle(cornerRadius: 12))
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .frame(width: 52, height: 72)
+            .background(Color.white.opacity(selected ? 0.22 : 0.08),
+                        in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .stroke(selected ? Color.blue : Color.clear, lineWidth: 2.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var orderedApps: [HubApp] {
         let ids = homeOrder.split(separator: ",").compactMap { Int($0) }
         let valid = ids.filter { id in apps.contains { $0.id == id } }
@@ -908,6 +980,11 @@ struct WorkHubRootView: View {
                     Toggle("窗口化模式", isOn: $windowEnabled)
                 } footer: {
                     Text("默认关闭。打开后四个软件变小窗口：拖标题栏移动、右下角缩放、点窗口置前、标题栏关闭/最大化回全屏；关掉恢复原全屏。")
+                }
+                Section {
+                    Toggle("多任务形态", isOn: $multitaskEnabled)
+                } footer: {
+                    Text("默认关闭。打开后左侧竖排四模块缩略图栏，点切换，主窗口大圆角卡片（无底部 Dock）；关掉恢复原样。与窗口化模式互斥。")
                 }
                 Section {
                     Toggle("上汽检测提示", isOn: $vwmsDiagEnabled)
