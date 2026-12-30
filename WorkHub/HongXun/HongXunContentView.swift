@@ -415,7 +415,33 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             return t;
           }
           function hasNonVinHint(t){
-            return /目的库区|目的库道|目的库位|电检库位|库区|库道|库位/.test(t || '');
+            return /实际库区|实际库道|实际库位|目的库区|目的库道|目的库位|电检库位|库区|库道|库位/.test(t || '');
+          }
+          // 下拉/选择器（1.7.42，只改鸿讯）：uni-picker/uni-data-select/
+          // select/role=combobox/「请选择」占位等是点按展开选项的控件，
+          // 不是可扫可填的文本框——入库确认弹窗「实际库位」即此类，
+          // 旧逻辑只认 input/textarea 且精确标签表漏「实际库位」，
+          // 多框弹窗容器里判定中断，导致误开扫描/误填。永不作回填目标。
+          function isPickerField(el){
+            var cur = el;
+            for (var depth = 0; depth < 5 && cur; depth++) {
+              var tag = (cur.tagName || '').toUpperCase();
+              if (tag === 'SELECT' || tag === 'UNI-PICKER'
+                  || tag === 'UNI-DATA-SELECT' || tag === 'UNI-COMBOX') return true;
+              var role = ((cur.getAttribute && cur.getAttribute('role')) || '').toLowerCase();
+              if (role === 'combobox' || role === 'listbox') return true;
+              if (((cur.getAttribute && cur.getAttribute('aria-haspopup')) || '') === 'listbox') return true;
+              var cls = (((cur.className || '') + '') + ' ' + (cur.id || '')).toLowerCase();
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              if (r && r.height > 0 && r.height <= 120
+                  && /(picker|dropdown|cascader|data-select|uni-select|combobox)/.test(cls)) return true;
+              if (hintText(cur).indexOf('请选择') >= 0) return true;
+              var txt = (r && r.height > 0 && r.height <= 90)
+                ? ((cur.innerText || cur.textContent || '') + '').replace(/\s+/g, '') : '';
+              if (txt.length > 0 && txt.length <= 30 && txt.indexOf('请选择') >= 0) return true;
+              cur = cur.parentElement;
+            }
+            return false;
           }
           // 祖先容器里可见输入框个数（hidden 不算）：标签只在同容器
           // 只有一个输入框时才归属该框，多框表单容器的文字不串行。
@@ -433,7 +459,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var er = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
             if (!er || er.height <= 0 || !root.querySelectorAll) return 0;
             var cy = (er.top + er.bottom) / 2;
-            var nonVinWords = ['目的库区','目的库道','目的库位','电检库位','库区','库道','库位'];
+            var nonVinWords = ['实际库区','实际库道','实际库位','目的库区','目的库道','目的库位','电检库位','推荐库位','当前库位','库区','库道','库位'];
             var vinWords = ['VIN码','车架号','VIN'];
             var els = root.querySelectorAll('div, span, label, p');
             var best = 1e9, kind = 0;
@@ -442,7 +468,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 .replace(/\\s+/g, '').replace(/^\\*/, '').replace(/[:：]$/, '');
               var k = 0;
               if (lt === '扫VIN码') k = 2;
-              else if (nonVinWords.indexOf(lt) >= 0) k = 1;
+              else if (nonVinWords.indexOf(lt) >= 0 || (lt.length <= 8 && /(库区|库道|库位)$/.test(lt))) k = 1;
               else if (vinWords.indexOf(lt.toUpperCase()) >= 0) k = 3;
               if (!k) continue;
               var lr = els[i].getBoundingClientRect();
@@ -457,9 +483,18 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 即使同表单别处有 VIN 字样也不填车架号进去。
           function isNonVinField(el){
             if (!el) return true;
+            if (isPickerField(el)) return true;
             if (hasNonVinHint(hintText(el))) return true;
             var cur = el.parentElement;
             for (var depth = 0; depth < 6 && cur; depth++) {
+              // 单行容器（弹窗实际库位行等）：行高/文长受限且含库位
+              // 类文字、无 VIN/车架号时归属本行，不因弹窗多框中断。
+              var rr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var rtxt = (rr && rr.height > 0 && rr.height <= 72)
+                ? ((cur.innerText || cur.textContent || '') + '').trim() : '';
+              if (rtxt.length > 0 && rtxt.length <= 60 && hasNonVinHint(rtxt)
+                  && rtxt.toUpperCase().indexOf('VIN') < 0
+                  && rtxt.indexOf('车架号') < 0) return true;
               if (containerInputCount(cur) !== 1) { if (nearestLabelKind(el, cur) === 1) return true; break; }
               if (hasNonVinHint(hintText(cur))) return true;
               var phEl = cur.querySelector ? cur.querySelector(
@@ -1019,7 +1054,34 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             return t.toUpperCase();
           }
           function hasNonVinHint(t){
-            return /目的库区|目的库道|目的库位|电检库位|库区|库道|库位/.test(t || '');
+            return /实际库区|实际库道|实际库位|目的库区|目的库道|目的库位|电检库位|库区|库道|库位/.test(t || '');
+          }
+          // 下拉/选择器（1.7.42，只改鸿讯）：入库确认弹窗「实际库位」
+          // 是点按展开选项的下拉控件（uni-picker/uni-data-select/
+          // select/div 形态，未必有 input），旧逻辑只对 input/textarea
+          // 做库位排除、精确标签表又漏「实际库位」，点其右半部会落到
+          // 同带兜底误开扫描/误填。此类控件点按一律透传网页原生下拉，
+          // 不开扫描、不自动填、不标记回填目标。
+          function isPickerLike(node){
+            var cur = node;
+            for (var depth = 0; depth < 5 && cur; depth++) {
+              var tag = (cur.tagName || '').toUpperCase();
+              if (tag === 'SELECT' || tag === 'UNI-PICKER'
+                  || tag === 'UNI-DATA-SELECT' || tag === 'UNI-COMBOX') return true;
+              var role = ((cur.getAttribute && cur.getAttribute('role')) || '').toLowerCase();
+              if (role === 'combobox' || role === 'listbox') return true;
+              if (((cur.getAttribute && cur.getAttribute('aria-haspopup')) || '') === 'listbox') return true;
+              var cls = (((cur.className || '') + '') + ' ' + (cur.id || '')).toLowerCase();
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              if (r && r.height > 0 && r.height <= 120
+                  && /(picker|dropdown|cascader|data-select|uni-select|combobox)/.test(cls)) return true;
+              if (vinHintText(cur).indexOf('请选择') >= 0) return true;
+              var txt = (r && r.height > 0 && r.height <= 90)
+                ? ((cur.innerText || cur.textContent || '') + '').replace(/\s+/g, '') : '';
+              if (txt.length > 0 && txt.length <= 30 && txt.indexOf('请选择') >= 0) return true;
+              cur = cur.parentElement;
+            }
+            return false;
           }
           // 祖先容器可见输入框个数：标签/占位只在同容器只有一个
           // 输入框时归属该框，多框表单容器的 VIN/库位文字不串行。
@@ -1037,7 +1099,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var er = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
             if (!er || er.height <= 0 || !root.querySelectorAll) return 0;
             var cy = (er.top + er.bottom) / 2;
-            var nonVinWords = ['目的库区','目的库道','目的库位','电检库位','库区','库道','库位'];
+            var nonVinWords = ['实际库区','实际库道','实际库位','目的库区','目的库道','目的库位','电检库位','推荐库位','当前库位','库区','库道','库位'];
             var vinWords = ['VIN码','车架号','VIN'];
             var els = root.querySelectorAll('div, span, label, p');
             var best = 1e9, kind = 0;
@@ -1046,7 +1108,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 .replace(/\\s+/g, '').replace(/^\\*/, '').replace(/[:：]$/, '');
               var k = 0;
               if (lt === '扫VIN码') k = 2;
-              else if (nonVinWords.indexOf(lt) >= 0) k = 1;
+              else if (nonVinWords.indexOf(lt) >= 0 || (lt.length <= 8 && /(库区|库道|库位)$/.test(lt))) k = 1;
               else if (vinWords.indexOf(lt.toUpperCase()) >= 0) k = 3;
               if (!k) continue;
               var lr = els[i].getBoundingClientRect();
@@ -1060,9 +1122,18 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 电检库位、库区、库道——优先级高于同表单别处的 VIN。
           function isNonVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+            if (isPickerLike(el)) return true;
             if (hasNonVinHint(vinHintText(el))) return true;
             var cur = el.parentElement;
             for (var depth = 0; depth < 6 && cur; depth++) {
+              // 单行容器（弹窗实际库位行等）：行高/文长受限且含库位
+              // 类文字、无 VIN/车架号时归属本行，不因弹窗多框中断。
+              var rr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              var rtxt = (rr && rr.height > 0 && rr.height <= 72)
+                ? ((cur.innerText || cur.textContent || '') + '').trim() : '';
+              if (rtxt.length > 0 && rtxt.length <= 60 && hasNonVinHint(rtxt)
+                  && rtxt.toUpperCase().indexOf('VIN') < 0
+                  && rtxt.indexOf('车架号') < 0) return true;
               if (containerInputCount(cur) !== 1) { if (nearestLabelKind(el, cur) === 1) return true; break; }
               if (hasNonVinHint(vinHintText(cur))) return true;
               var phEl = cur.querySelector ? cur.querySelector(
@@ -1188,8 +1259,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               ? target.getBoundingClientRect() : null;
             if (!tr || tr.height <= 0 || tr.height > 80) return out;
             var centerY = (tr.top + tr.bottom) / 2;
-            var nonVinWords = ['目的库区','目的库道','目的库位','电检库位',
-                               '库区','库道','库位'];
+            var nonVinWords = ['实际库区','实际库道','实际库位','目的库区',
+                               '目的库道','目的库位','电检库位','推荐库位',
+                               '当前库位','库区','库道','库位'];
             var vinWords = ['VIN码','车架号','VIN'];
             var bestNon = 1e9, bestScan = 1e9, bestVin = 1e9;
             var els = document.querySelectorAll('div, span, label, p');
@@ -1198,7 +1270,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 .replace(/\\s+/g, '').replace(/^\\*/, '').replace(/[:：]$/, '');
               var kind = 0;
               if (lt === '扫VIN码') kind = 2;
-              else if (nonVinWords.indexOf(lt) >= 0) kind = 1;
+              else if (nonVinWords.indexOf(lt) >= 0 || (lt.length <= 8 && /(库区|库道|库位)$/.test(lt))) kind = 1;
               else if (vinWords.indexOf(lt.toUpperCase()) >= 0) kind = 3;
               if (!kind) continue;
               var lr = els[i].getBoundingClientRect();
@@ -1725,6 +1797,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 if (tch) { cx = tch.clientX; cy = tch.clientY; }
               }
             }
+            // 下拉/选择器点按透传网页原生下拉（实际库位等）：合成与
+            // 真实点按都不拦截、不开扫描、不误填 VIN。
+            if (isPickerLike(target)) {
+              if (e && e.isTrusted) diag('点框判定：下拉框放行');
+              return false;
+            }
             // 合成/程序事件（isTrusted=false）永不触发扫码/填入；
             // 软抑制窗口内落在 VIN 行的合成点击还要拦下传播，
             // 防回填后网页靠合成点击/自动聚焦重开它自己的慢扫码。
@@ -1795,16 +1873,15 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
             }
             if (!el && !bands.scanVin) { diag('点框判定：没认出 VIN 框'); return false; }
-            // 库位标签同带只在点按不在 VIN 框范围内时才放行；
-            // 点在 VIN 框（含右半框 红框）上不被相邻库位行误伤。
-            if (bands.nonVin) {
-              var elRect = el && el.getBoundingClientRect
-                ? el.getBoundingClientRect() : null;
-              var tapInVinBox = !!elRect && typeof cx === 'number'
-                && typeof cy === 'number'
-                && cy >= elRect.top - 10 && cy <= elRect.bottom + 10
-                && cx >= elRect.left - 160 && cx <= elRect.right + 64;
-              if (!tapInVinBox) return false;
+            // 库位标签为同带最近标签时放行（1.7.42）：旧逻辑以兜底
+            // 找到的 el 范围判 tapInVinBox，弹窗实际库位行与背景/
+            // 同带 VIN 框重叠时兜底 el 命中范围、库位放行被抵消，
+            // 右半部误开扫描。仅点到的真实框本身是 VIN 框、或同带
+            // 扫VIN码标签更近时才不放行，防相邻库位行误伤 VIN 行。
+            if (bands.nonVin && !bands.scanVin
+                && !(tapped && isVinInput(tapped))) {
+              diag('点框判定：库位标签行放行');
+              return false;
             }
             var inp = el ? realInputFor(el, cy) : realInputFor(target, cy);
             if (bands.scanVin && tapped && !isNonVinInput(tapped)
