@@ -82,6 +82,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     @Published var canGoBack = false
     @Published var loadError: String?
     @Published var toast: String?
+    @Published var toastIsSuccess = false
     @Published var pendingExternalURL: URL?
     @Published var savedUsername: String?
     /// 扫码记录（只存本机 UserDefaults，不上传）：完整车架号、
@@ -343,13 +344,17 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         if webView.canGoBack { webView.goBack() }
     }
 
-    func showToast(_ text: String) {
-        toast = text
-        toastTask?.cancel()
-        toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
-            if !Task.isCancelled {
-                await MainActor.run { self?.toast = nil }
+    func showToast(_ text: String, success: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.toast = text
+            self.toastIsSuccess = success
+            self.toastTask?.cancel()
+            self.toastTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled {
+                    await MainActor.run { self?.toast = nil; self?.toastIsSuccess = false }
+                }
             }
         }
     }
@@ -748,7 +753,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                     return
                 }
                 if title == "下线管理" {
-                    self.showToast("已退回下线管理")
+                    self.showToast("操作成功：已退回下线管理", success: true)
                     return
                 }
                 if snap["confirmDialog"] == "1" {
@@ -981,7 +986,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.endTransferToken == token else { return }
                 if case .success(let value) = result, (value as? String) == "ok" {
-                    self.showToast("结束驳运成功，已退回下线管理")
+                    self.showToast("操作成功：结束驳运，已退回下线管理", success: true)
                 } else {
                     self.showToast("结束驳运成功，请手动返回下线管理")
                 }
@@ -1272,7 +1277,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           var waited = 0, lastActionAt = 0;
           while (waited <= 6000) {
             if (window.__vwmsFillToken !== fillToken) return 'superseded';
-            if (location.href !== startHref) return (clicked['确认'] || clicked['选择'] || clicked['开始驳运']) ? 'confirmed' : 'filled';
+            if (location.href !== startHref) return (clicked['确认'] || clicked['选择'] || clicked['开始驳运']) ? ('confirmed:' + Object.keys(clicked).join('+')) : 'filled';
             var acted = false;
             vinBlocked = '';
             // 无计划移位：弹窗「选择」须完整 VIN 与扫描全等才点，点一次立即停，
@@ -1280,7 +1285,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             if (!isQueryPage && !clicked['选择']) {
               var sel = newNamedButton(['选择'], preExistingConfirms, preConfirmSigs, true);
               if (sel) { tapEl(sel); clicked['选择'] = true; acted = true;
-                if (isNoPlan) return 'confirmed'; }
+                if (isNoPlan) return 'confirmed:' + Object.keys(clicked).join('+'); }
             }
             // 驳运页：选择已点、或无选择弹窗（等约0.9秒）时，
             // 卡片完整 VIN 比对相同才点开始驳运；不一致绝不点。
@@ -1292,9 +1297,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
               var btn = newNamedButton(['确认'], preExistingConfirms, preConfirmSigs, true);
               if (btn) { tapEl(btn); clicked['确认'] = true; acted = true;
                 // 无计划移位点完确认立即停，不再轮询等后续按钮（含开始驳运）。
-                if (isNoPlan) return 'confirmed'; }
+                if (isNoPlan) return 'confirmed:' + Object.keys(clicked).join('+'); }
             }
-            if (clicked['开始驳运']) return 'confirmed';
+            if (clicked['开始驳运']) return 'confirmed:' + Object.keys(clicked).join('+');
             // 弹窗完整 VIN 与扫描不一致：等约 0.9 秒仍无匹配行就停住不点。
             if (!clicked['选择'] && !clicked['确认'] && vinBlocked === 'mismatch' && waited > 900) return 'vinmismatch';
             if (acted) { lastActionAt = waited; }
@@ -1304,7 +1309,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             waited += 60;
           }
           if (window.__vwmsFillToken !== fillToken) return 'superseded';
-          if (clicked['确认'] || clicked['选择']) return 'confirmed';
+          if (clicked['确认'] || clicked['选择']) return 'confirmed:' + Object.keys(clicked).join('+');
           if (vinBlocked === 'mismatch') return 'vinmismatch';
           if (vinBlocked === 'unverified') return 'vinunverified';
           return 'filled';
@@ -1322,7 +1327,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 }
                 // 填入完成后续抑制窗口：页面响应后自动聚焦 VIN 框
                 // （准备下一辆）不重开扫码，真实点按不受影响。
-                if code == "confirmed" || code == "filled"
+                if code.hasPrefix("confirmed") || code == "filled"
                     || code == "vinmismatch" || code == "vinunverified" {
                     // 真实点按尽快放行：原生抑制只挡扫码页关闭动画
                     // 期间的延迟点按，0.8 秒足够，不叠加长窗口。
@@ -1335,12 +1340,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 case "superseded":
                     // 同一扫码内被后一次填入（如进驳运页填入）作废，静默。
                     break
-                case "confirmed":
+                case _ where code.hasPrefix("confirmed"):
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
                         self.offlineFillSucceededAt = Date()
                     }
-                    self.showToast("\(toastLabel) \(value) 并点确认")
+                    let actions = code.dropFirst("confirmed:".count)
+                    self.showToast("操作成功：\(toastLabel) \(value)" + (actions.isEmpty ? " 并点确认" : "，已点\(actions)"), success: true)
                     onComplete?(true)
                 case "vinmismatch":
                     if offlineBaseline != nil,
@@ -1363,7 +1369,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                         self.offlineFillSucceededToken = scanToken
                         self.offlineFillSucceededAt = Date()
                     }
-                    self.showToast("\(toastLabel) \(value)")
+                    self.showToast("操作成功：\(toastLabel) \(value)", success: true)
                     onComplete?(true)
                 default:
                     if offlineBaseline != nil,
@@ -1839,7 +1845,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                 }
                 switch code {
                 case "ok":
-                    self.showToast("已打开\(child)")
+                    self.showToast("操作成功：已打开\(child)", success: true)
                     completion?(true)
                 case "parent-no-reaction":
                     self.showToast("点\(parent)没反应，请截图反馈")
@@ -2439,7 +2445,7 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
         if CredentialStore.save(credential) {
             savedUsername = credential.username
             autoLoginClickCount = 0
-            showToast(isFirstSave ? "账号已保存，下次自动登录" : "已更新保存的账号密码")
+            showToast(isFirstSave ? "操作成功：账号已保存，下次自动登录" : "操作成功：已更新保存的账号密码", success: true)
         } else {
             showToast("账号保存失败，请在账号页检查")
         }
@@ -3521,14 +3527,21 @@ struct VWMSContentView: View, Equatable {
         }
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
-                Text(toast)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.78), in: Capsule())
-                    .padding(.bottom, 96)
-                    .transition(.opacity)
+                HStack(spacing: 6) {
+                    if model.toastIsSuccess {
+                        Image(systemName: "checkmark.circle.fill")
+                    }
+                    Text(toast).multilineTextAlignment(.center)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background((model.toastIsSuccess ? Color.green : Color.black).opacity(0.88), in: Capsule())
+                .padding(.horizontal, 24)
+                .padding(.bottom, 150)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }
         .overlay(alignment: .bottom) {
