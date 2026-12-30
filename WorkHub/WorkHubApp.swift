@@ -73,6 +73,38 @@ final class HubModel: ObservableObject {
             forName: UIResponder.keyboardWillHideNotification,
             object: nil, queue: nil
         ) { [weak self] _ in self?.keyboardVisible = false }
+        // 内存警告：只清可再生缓存并通知各相机停机释放帧缓冲，
+        // 不清网站数据/Cookie/Keychain，不拆常驻模块，登录态不动
+        // （1.7.40 闪退回桌面修复：jetsam 前先主动降内存）。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in self?.handleMemoryWarning() }
+    }
+
+    private func handleMemoryWarning() {
+        URLCache.shared.removeAllCachedResponses()
+        NotificationCenter.default.post(
+            name: Notification.Name("WorkHub.memoryWarning"),
+            object: nil)
+    }
+
+    /// 只挂载不激活（1.7.40 分帧打开第一步）：首次进入时把模块
+    /// 视图/模型建出来常驻，但不切 activeApp、不发 tabChanged，
+    /// 网页首次 load 与相机启动都等 activate 后才走，避免点击
+    /// 同一帧同步挂载重模块 + 全屏合成 + 动画叠加冲内存峰值
+    /// 被系统 jetsam 杀回桌面。已挂载时无操作。
+    func mount(_ id: Int) {
+        if !visited.contains(id) { visited.insert(id) }
+    }
+
+    /// 激活已挂载模块（分帧打开第二步）：切 activeApp 发
+    /// tabChanged，网页首次 load/相机/定位在此时才启动；
+    /// 调用方等帧后再启动转场动画，三者不在同一帧。
+    func activate(_ id: Int) {
+        navGeneration += 1
+        if dragOffset != 0 { dragOffset = 0 }
+        if activeApp != id { activeApp = id }
     }
 
     func open(_ id: Int) {
@@ -81,9 +113,8 @@ final class HubModel: ObservableObject {
         // objectWillChange，根视图连同四个常驻模块会被重复
         // 失效重算（visited 已含该 id、dragOffset 已是 0 时
         // 旧版每次切换都白写两次）。
-        if !visited.contains(id) { visited.insert(id) }
-        if dragOffset != 0 { dragOffset = 0 }
-        if activeApp != id { activeApp = id }
+        mount(id)
+        activate(id)
     }
 
     /// 收起键盘：编辑状态（预调表单元格/仓储输入框/扫码设置）下
@@ -153,8 +184,7 @@ struct WorkHubRootView: View {
     /// 弹簧约 0.55 秒收尾。无深色衬底、无变暗遮罩、无描边、
     /// 无阴影，卡片外是白色底，不留黑边。cardPhase 0→1 经
     /// Animatable 修饰器逐帧驱动 scale/offset/圆角（只动
-    /// 合成变换，无滤镜/阴影/3D 形变），每层先
-    /// compositingGroup 预合成一张再变换，
+    /// 合成变换，无滤镜/阴影/3D 形变、无全屏预合成），
     /// 网页层不逐帧重绘，目标 60fps。模块只做变换不重建，
     /// 常驻与登录态不变；主页打开由小变大 0.65 秒、玻璃
     /// 卡片/快捷条、快捷条拖动防误触/顺滑均不走此动画。
@@ -195,7 +225,7 @@ struct WorkHubRootView: View {
                 // 恢复作背景。打开放大期间主页保持隐藏（白底），
                 // 主页卡片阴影不透出、不衬边。
                 .opacity(model.activeApp == nil || model.dragOffset > 0 ? 1 : 0)
-                .allowsHitTesting(model.activeApp == nil)
+                .allowsHitTesting(model.activeApp == nil && !isOpening)
                 .accessibilityHidden(model.activeApp != nil)
 
             ZStack {
@@ -206,10 +236,9 @@ struct WorkHubRootView: View {
                         .equatable()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        // 多任务卡片修饰器（Animatable）：整层
-                        // 先 compositingGroup 预合成一张，动画
+                        // 多任务卡片修饰器（Animatable）：动画
                         // 逐帧只按 phase 算 scale/offset/圆角，
-                        // 网页层不逐帧重绘
+                        // 不做全屏预合成（见 CardFaceModifier）
                         .modifier(cardFace(for: 0))
                         .zIndex(cardZIndex(for: 0))
                         .allowsHitTesting(model.activeApp == 0 && !model.isSwitching)
@@ -219,10 +248,9 @@ struct WorkHubRootView: View {
                     ScannerRootView(topInset: model.topInset,
                                     isActive: model.activeApp == 1)
                         .equatable()
-                        // 多任务卡片修饰器（Animatable）：整层
-                        // 先 compositingGroup 预合成一张，动画
+                        // 多任务卡片修饰器（Animatable）：动画
                         // 逐帧只按 phase 算 scale/offset/圆角，
-                        // 网页层不逐帧重绘
+                        // 不做全屏预合成（见 CardFaceModifier）
                         .modifier(cardFace(for: 1))
                         .zIndex(cardZIndex(for: 1))
                         .allowsHitTesting(model.activeApp == 1 && !model.isSwitching)
@@ -233,10 +261,9 @@ struct WorkHubRootView: View {
                         .equatable()
                         .padding(.top, contentTop)
                         .padding(.bottom, model.bottomInset)
-                        // 多任务卡片修饰器（Animatable）：整层
-                        // 先 compositingGroup 预合成一张，动画
+                        // 多任务卡片修饰器（Animatable）：动画
                         // 逐帧只按 phase 算 scale/offset/圆角，
-                        // 网页层不逐帧重绘
+                        // 不做全屏预合成（见 CardFaceModifier）
                         .modifier(cardFace(for: 2))
                         .zIndex(cardZIndex(for: 2))
                         .allowsHitTesting(model.activeApp == 2 && !model.isSwitching)
@@ -247,10 +274,9 @@ struct WorkHubRootView: View {
                         .equatable()
                         .padding(.top, max(model.topInset - 12, 44))
                         .padding(.bottom, model.bottomInset)
-                        // 多任务卡片修饰器（Animatable）：整层
-                        // 先 compositingGroup 预合成一张，动画
+                        // 多任务卡片修饰器（Animatable）：动画
                         // 逐帧只按 phase 算 scale/offset/圆角，
-                        // 网页层不逐帧重绘
+                        // 不做全屏预合成（见 CardFaceModifier）
                         .modifier(cardFace(for: 3))
                         .zIndex(cardZIndex(for: 3))
                         .allowsHitTesting(model.activeApp == 3 && !model.isSwitching)
@@ -258,11 +284,16 @@ struct WorkHubRootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // 主页状态下软件层整层移出屏幕（保留各模块 @StateObject
-            // 与 WebView 登录态，只是不在屏内、不拦截），杜绝白底
-            // 合成层残留盖住主页。进入软件/右滑时按 dragOffset 定位。
+            // 主页状态下软件层整层透明隐藏（保留各模块 @StateObject
+            // 与 WebView 登录态，只是不显示、不拦截）。旧版
+            // offset(10000) 把四个全屏层平移到屏外极远处，合成器
+            // 仍为每层保留全屏 backing 并参与合成，是点击闪退的
+            // 内存峰值嫌疑之一（1.7.40 改透明隐藏，闲置层不合成；
+            // 各闲置模块自身 opacity 亦为 0，双重保证不露白底）。
+            // 进入软件/右滑时按 dragOffset 定位。
             .scaleEffect(enteringScale, anchor: .center)
-            .offset(x: model.activeApp == nil ? 10000 : model.dragOffset)
+            .offset(x: model.dragOffset)
+            .opacity(model.activeApp == nil ? 0 : 1)
             // 右滑过渡：简单跟手右移露出主页（系统返回式），
             // 不缩小不淡出；滑不够回弹恢复原样。整层不挂
             // shadow：旧版常驻阴影修饰器在放大/切换/右滑后
@@ -408,50 +439,58 @@ struct WorkHubRootView: View {
         let order = orderedApps.map(\.id)
         let fromIndex = order.firstIndex(of: current) ?? current
         let toIndex = order.firstIndex(of: target) ?? target
+        let firstVisit = !model.visited.contains(target)
         cardGeneration += 1
         let generation = cardGeneration
         model.dismissKeyboard()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // 全部转场状态（含 isSwitching）在同一个无动画事务里
-        // 一次写完，只失效重算一次；旧版先单独写 isSwitching
-        // 再写一组 @State 再 open（内含多次 @Published），
-        // 同一点击里根视图被反复失效、快捷条先拆一次，
-        // 首帧被状态 churn 占满，表现为点下去卡一下。
-        // 先无动画把新卡置于屏外起始位（缩放 0.88、圆角
-        // 卡片态，完全在屏外不露边）、旧卡正对原位，再切
-        // activeApp（新模块首次进入也在此常驻挂载），等一帧
-        // 让起始帧先提交再动（旧版等两帧，旧卡静止两帧本身
-        // 就是可感知的停顿；一帧足够提交起始帧，新卡栅格
-        // 在滑入过程中由合成层完成）。
-        var t = Transaction(); t.disablesAnimations = true
-        withTransaction(t) {
-            if enteringScale != 1 { enteringScale = 1 }
-            cardFrom = current
-            cardTo = target
-            cardDirection = toIndex > fromIndex ? 1 : -1
-            cardPhase = 0
-            model.isSwitching = true
-        }
-        model.open(target)
-        CardFrameWaiter.wait(frames: 1) {
+        // 1.7.40 分帧切换（点任一软件闪退回桌面修复）：旧版同一
+        // 点击里同步挂载重模块（建 WKWebView/相机）+ 切 activeApp
+        // 触发首次 load/相机 + 全屏预合成层 + 卡片动画，内存峰值
+        // 叠在同一帧疑似被 jetsam 杀掉。现拆三步、步间等帧：
+        // ① 只挂载目标模块（不激活、不 load、不启相机，目标层
+        //    透明隐藏，当前软件照常显示），等帧让挂载帧提交；
+        // ② 置卡片起始位并激活（tabChanged 后网页首次 load/
+        //    相机才启动），再等两帧让起始帧与 load 启动错开；
+        // ③ 才启动卡片弹簧动画。业务流程与动画参数不变。
+        model.isSwitching = true
+        model.mount(target)
+        CardFrameWaiter.wait(frames: firstVisit ? 2 : 1) {
             guard cardGeneration == generation else { return }
-            // 弹簧收尾像 iOS 多任务滑动：response 0.52、
-            // damping 0.88 近乎无过冲（约 0.3%），phase
-            // 轻微越界由修饰器钳制圆角、缩放位移
-            // 线性外推不跳变；约 0.55 秒基本落定。
-            // 复位挂动画完成回调，不再用固定 0.68 秒计时器：
-            // 掉帧时固定时刻复位会把未落定的弹簧硬 snap 到
-            // 终点（尾部卡一下），正常时又让快捷条晚回来。
-            // 另留 1.2 秒兜底计时器防完成回调不来时
-            // isSwitching 卡死；复位幂等，先到者生效。
-            withAnimation(.spring(response: 0.52, dampingFraction: 0.88),
-                          completionCriteria: .logicallyComplete) {
-                cardPhase = 1
-            } completion: {
-                finishCardSwitch(generation: generation)
+            guard model.activeApp == current else {
+                model.isSwitching = false
+                return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                finishCardSwitch(generation: generation)
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) {
+                if enteringScale != 1 { enteringScale = 1 }
+                cardFrom = current
+                cardTo = target
+                cardDirection = toIndex > fromIndex ? 1 : -1
+                cardPhase = 0
+            }
+            model.activate(target)
+            CardFrameWaiter.wait(frames: 2) {
+                guard cardGeneration == generation else { return }
+                guard cardFrom != nil, model.activeApp == target else {
+                    finishCardSwitch(generation: generation)
+                    return
+                }
+                // 弹簧收尾像 iOS 多任务滑动：response 0.52、
+                // damping 0.88 近乎无过冲（约 0.3%），phase
+                // 轻微越界由修饰器钳制圆角、缩放位移
+                // 线性外推不跳变；约 0.55 秒基本落定。
+                // 复位挂动画完成回调 + 1.2 秒兜底计时器，
+                // 复位幂等，先到者生效。
+                withAnimation(.spring(response: 0.52, dampingFraction: 0.88),
+                              completionCriteria: .logicallyComplete) {
+                    cardPhase = 1
+                } completion: {
+                    finishCardSwitch(generation: generation)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    finishCardSwitch(generation: generation)
+                }
             }
         }
     }
@@ -482,27 +521,46 @@ struct WorkHubRootView: View {
         isOpening = true
         openingGeneration += 1
         let generation = openingGeneration
+        let firstVisit = !model.visited.contains(app.id)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // 先无动画把软件层置为缩小的起始状态再切入，下一帧才
-        // 启动放大，保证起始帧真实渲染不被合并掉
-        var t = Transaction(); t.disablesAnimations = true
-        withTransaction(t) {
-            enteringScale = 0.70
-        }
-        model.open(app.id)
-        DispatchQueue.main.async {
+        // 1.7.40 分帧打开（点任一软件闪退回桌面修复）：旧版点击
+        // 同一帧同步挂载重模块 + 切 activeApp 触发首次 load/相机
+        // + 全屏预合成层放大，内存峰值叠加疑似 jetsam。现拆三步：
+        // ① 只挂载（不激活、不 load、不启相机，主页照常显示、
+        //    点按已屏蔽），等帧让挂载帧提交；
+        // ② 置缩小起始位并激活（网页首次 load/相机此时才启动），
+        //    再等两帧让起始帧与 load 启动错开；
+        // ③ 才启动由小变大弹簧。动画参数与业务流程不变。
+        model.mount(app.id)
+        CardFrameWaiter.wait(frames: firstVisit ? 2 : 1) {
             guard openingGeneration == generation else { return }
-            // 复位挂动画完成回调（同卡片转场）：固定 0.7 秒
-            // 计时器在掉帧时会硬 snap 未落定的弹簧；1.2 秒
-            // 兜底防回调不来时 isOpening 卡死、快捷条不回来。
-            withAnimation(.spring(response: 0.65, dampingFraction: 0.84),
-                          completionCriteria: .logicallyComplete) {
-                enteringScale = 1
-            } completion: {
+            guard model.activeApp == nil else {
                 finishOpening(generation: generation)
+                return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                finishOpening(generation: generation)
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) {
+                enteringScale = 0.70
+            }
+            model.activate(app.id)
+            CardFrameWaiter.wait(frames: 2) {
+                guard openingGeneration == generation else { return }
+                guard model.activeApp == app.id else {
+                    // 等待期间已右滑回主页：复位，不把动画补到主页上
+                    finishOpening(generation: generation)
+                    return
+                }
+                // 复位挂动画完成回调 + 1.2 秒兜底计时器防
+                // isOpening 卡死、快捷条不回来；复位幂等。
+                withAnimation(.spring(response: 0.65, dampingFraction: 0.84),
+                              completionCriteria: .logicallyComplete) {
+                    enteringScale = 1
+                } completion: {
+                    finishOpening(generation: generation)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    finishOpening(generation: generation)
+                }
             }
         }
     }
@@ -1006,12 +1064,15 @@ struct SideSwitcherView: View {
 /// 320×(1-缩放) 钳 0~44，卡片态约 38~44pt、贴合全屏时
 /// 0，起止帧与全屏严丝合缝不跳。无变暗遮罩、无描边、
 /// 无阴影、无深色衬底，卡片外白底，不留黑边/阴影残留。
-/// 性能：content 先垫白底（卡片实体，网页模块顶部留白
-/// 区不透底）再 compositingGroup 预合成一张（常驻结构
-/// 不变，不因转场增删修饰器而重建 WKWebView/丢登录态），
-/// 圆角 clip 常驻（闲置半径 0），每帧只动
-/// scale/offset/clip 半径，无滤镜/阴影/3D，content 本身
-/// 不重算、网页层不逐帧重绘，目标 60fps。弹簧 phase
+/// 性能（1.7.40 闪退修复）：旧版每层常驻 compositingGroup
+/// 全屏预合成 + clipShape 全屏蒙版，四个常驻模块各一份全屏
+/// backing，打开放大/卡片转场时再整体变换，内存峰值疑似
+/// jetsam 杀回桌面。现去掉 compositingGroup 与 clipShape：
+/// 转场只动 scale/offset 合成变换（WKWebView/相机预览本就
+/// 是独立图层，变换由合成器完成、不逐帧重绘网页），圆角
+/// 改 layer 级 cornerRadius 且只在转场层半径 >0、闲置层
+/// 半径 0 不裁剪不建蒙版。修饰器链结构常驻不变（不因
+/// 转场增删修饰器而重建 WKWebView/丢登录态）。弹簧 phase
 /// 轻微越界时缩放/位移线性外推、圆角钳制，不跳变。
 private struct CardFaceModifier: ViewModifier, Animatable {
     enum Role { case idle, from, to }
@@ -1043,16 +1104,14 @@ private struct CardFaceModifier: ViewModifier, Animatable {
             offsetX = direction * width * 0.96 * (1 - phase)
             opacity = 1
         }
-        // 圆角量化到整数 pt：clipShape 半径每帧微变会让
-        // 蒙版每帧重栅格，量化后只在整数变化时更新蒙版，
-        // 视觉无差、逐帧合成开销减半以上。
+        // 圆角量化到整数 pt：半径每帧微变会让图层反复
+        // 重算裁剪，量化后只在整数变化时更新，视觉无差。
+        // 闲置层 scale=1 半径恒 0：cornerRadius(0) 不裁剪、
+        // 不建全屏蒙版；只有转场层半径 >0 才裁圆角。
         let radius = min(max(320 * (1 - scale), 0), 44).rounded()
-        let shape = RoundedRectangle(cornerRadius: radius,
-                                     style: .continuous)
         return content
             .background(Color.white)
-            .compositingGroup()
-            .clipShape(shape)
+            .cornerRadius(radius)
             .scaleEffect(scale, anchor: .center)
             .opacity(opacity)
             .offset(x: offsetX)
