@@ -668,8 +668,15 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return best;
           }
-          // 无搜索按钮时，只对搜索/查询形态的框发一次 Enter 确认
-          // （uni confirm），操作页普通 VIN 框不发，免重复提交。
+          // 无搜索按钮时发 Enter/confirm 的条件（1.7.41 扩大，
+          // 只改鸿讯）：①搜索/查询形态框；②页面标题/正文顶部
+          // 为入库任务/出库任务（截图页只有一个全宽框、框内
+          // 右侧扫码图标、无搜索按钮、提示不含搜索/查询，
+          // 旧条件两样都不中，填完停住不自动确认/搜索）；
+          // ③结构判定：全页只有一个可见可用输入框、填入完整
+          // 17 位 VIN、且无可见提交/保存/确认动作按钮。
+          // 操作页如移车待检多框/有保存，三条都不中，不发
+          // Enter，不重复提交。
           function isSearchLikeBox(){
             if ((target.type || '').toLowerCase() === 'search') return true;
             var t = hintText(target);
@@ -685,20 +692,91 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return false;
           }
+          function isTaskTitlePage(){
+            var doc = target.ownerDocument || document;
+            var dt = normText(doc.title || '');
+            if (dt.indexOf('入库任务') >= 0 || dt.indexOf('出库任务') >= 0) return true;
+            var view = doc.defaultView || window;
+            var topLimit = (view.innerHeight || 0) * 0.18;
+            var els = doc.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+            for (var i = 0; i < els.length; i++) {
+              var t = normText(els[i].innerText || els[i].textContent || '');
+              if (t !== '入库任务' && t !== '出库任务') continue;
+              var r = els[i].getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return true;
+            }
+            return false;
+          }
+          function hasVisibleActionButton(){
+            for (var d = 0; d < allDocs.length; d++) {
+              var els = allDocs[d].querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.disabled) continue;
+                var txt = normText(el.innerText || el.textContent || el.value || '');
+                if (txt !== '提交' && txt !== '保存' && txt !== '确认') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                var st = el.ownerDocument.defaultView.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                return true;
+              }
+            }
+            return false;
+          }
+          function isOnlyUsableInput(){
+            var n = 0;
+            for (var d = 0; d < allDocs.length; d++) {
+              var list = allDocs[d].querySelectorAll(
+                'input, textarea, [contenteditable="true"]');
+              for (var i = 0; i < list.length; i++) {
+                if (usable(list[i])) { n++; if (n > 1) return false; }
+              }
+            }
+            return n === 1;
+          }
+          function shouldDispatchEnter(){
+            if (isSearchLikeBox()) return true;
+            if (isTaskTitlePage()) return true;
+            return /^[A-HJ-NPR-Z0-9]{17}$/.test((v || '').toUpperCase())
+              && isOnlyUsableInput() && !hasVisibleActionButton();
+          }
           function dispatchEnterOnce(){
-            ['keydown','keyup'].forEach(function(type){
+            // 填入后框已 blur：先以 inputmode=none 重新 focus
+            // （不弹键盘；程序聚焦标记防软抑制 focusin 立即
+            // 失焦），再发 keydown/keypress/keyup。KeyboardEvent
+            // 构造器传 keyCode 在 WebKit 可能仍为 0，用
+            // defineProperty 强制 keyCode/which=13，uni @confirm
+            // 判 keyCode 时也收得到。confirm 对输入框本身及其
+            // 父级各派发一次冒泡事件，最后 blur 恢复 inputmode。
+            // 只发一轮，去重与新确认轮询沿用外层逻辑。
+            var oldIM = target.getAttribute('inputmode');
+            try { target.setAttribute('inputmode','none'); } catch(e) {}
+            window.__vwmsProgramFocus = true;
+            if (win !== window) win.__vwmsProgramFocus = true;
+            try { target.focus(); } catch(e) {}
+            window.__vwmsProgramFocus = false;
+            if (win !== window) win.__vwmsProgramFocus = false;
+            ['keydown','keypress','keyup'].forEach(function(type){
               var ev = null;
               try {
                 ev = new win.KeyboardEvent(type, {bubbles:true, cancelable:true,
                   key:'Enter', code:'Enter', keyCode:13, which:13});
               } catch(e) { ev = null; }
               if (!ev) { ev = target.ownerDocument.createEvent('Event'); ev.initEvent(type, true, true); }
+              try { Object.defineProperty(ev, 'keyCode', {get:function(){ return 13; }}); } catch(e) {}
+              try { Object.defineProperty(ev, 'which', {get:function(){ return 13; }}); } catch(e) {}
               try { target.dispatchEvent(ev); } catch(e) {}
             });
+            try { target.dispatchEvent(
+              new win.CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(e) {}
             if (target.parentElement) {
               try { target.parentElement.dispatchEvent(
                 new win.CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(e) {}
             }
+            try { target.blur(); } catch(e) {}
+            try { if (oldIM === null) target.removeAttribute('inputmode'); else target.setAttribute('inputmode', oldIM); } catch(e) {}
           }
           // 真实编辑插入（同 fillInto）：uni-app/Vue 表单模型靠浏览器
           // 编辑事件更新，直接改 value 只改显示、模型为空，保存转圈。
@@ -778,8 +856,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           target.removeAttribute('data-vwms-target');
           if (!filled) return 'fillfailed';
           // 填入后自动搜索一次（鸿讯搜索框右侧「搜索」）：等模型
-          // 更新一拍再点同行搜索按钮；无按钮且为搜索/查询框才发
-          // Enter。去重：同框同 VIN 2.5 秒内只搜一次，连扫新 token
+          // 更新一拍再点同行搜索按钮；无按钮时按 shouldDispatchEnter
+          // 扩大条件（搜索/查询形态、入库/出库任务页、单框完整
+          // VIN 无动作按钮）发一轮 Enter/confirm。去重：同框同
+          // VIN 2.5 秒内只搜一次，连扫新 token
           // 作废旧轮询。点搜索后继续等新确认（搜索结果弹窗）。
           var searched = false;
           if (!(window.__vwmsLastSearchEl === target
@@ -795,7 +875,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 window.__vwmsLastSearchEl = target;
                 tapEl(sBtn);
                 searched = true;
-              } else if (isSearchLikeBox()) {
+              } else if (shouldDispatchEnter()) {
                 window.__vwmsLastSearchAt = Date.now();
                 window.__vwmsLastSearchVin = v;
                 window.__vwmsLastSearchEl = target;
@@ -1318,7 +1398,9 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               && Date.now() - window.__vwmsLastAutoFillAt < 3000;
           }
           // 左点填入后同扫码回填：自动点同行「搜索」一次（无按钮
-          // 且搜索/查询框才发 Enter），同框同 VIN 2.5 秒内只搜一次，
+          // 时按与扫码回填一致的扩大条件发一轮 Enter/confirm：
+          // 搜索/查询形态、入库/出库任务页、单框完整 VIN 无
+          // 提交/保存/确认按钮），同框同 VIN 2.5 秒内只搜一次，
           // 与扫码回填共用 window 去重登记，防两路重复搜索。
           function scheduleSearchAfterFill(inp, v){
             if (window.__vwmsLastSearchEl === inp
@@ -1389,6 +1471,114 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 }
               }, 60);
             }
+            // 与扫码回填 shouldDispatchEnter/dispatchEnterOnce
+            // 一致的判定与派发（1.7.41，只改鸿讯）：入库任务页
+            // 单全宽框、无搜索按钮、提示不含搜索/查询时也发
+            // Enter/confirm；移车待检等多框/有保存操作页不发。
+            function normTextTap(t){
+              return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, '');
+            }
+            function isSearchLikeBoxTap(){
+              if ((inp.type || '').toLowerCase() === 'search') return true;
+              if (/搜索|查询/.test(vinHintText(inp))) return true;
+              var cur = inp.parentElement;
+              for (var depth = 0; depth < 4 && cur; depth++) {
+                if (/搜索|查询/.test(vinHintText(cur))) return true;
+                var phEl = cur.querySelector ? cur.querySelector(
+                  '.uni-input-placeholder, [class*="placeholder"]') : null;
+                var phText = phEl ? ((phEl.innerText || phEl.textContent || '') + '') : '';
+                if (/搜索|查询/.test(phText)) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            }
+            function isTaskTitlePageTap(){
+              var dt = normTextTap(document.title || '');
+              if (dt.indexOf('入库任务') >= 0 || dt.indexOf('出库任务') >= 0) return true;
+              var topLimit = (window.innerHeight || 0) * 0.18;
+              var els = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+              for (var i = 0; i < els.length; i++) {
+                var t = normTextTap(els[i].innerText || els[i].textContent || '');
+                if (t !== '入库任务' && t !== '出库任务') continue;
+                var r = els[i].getBoundingClientRect();
+                if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return true;
+              }
+              return false;
+            }
+            function hasVisibleActionButtonTap(){
+              var els = document.querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.disabled) continue;
+                var txt = normTextTap(el.innerText || el.textContent || el.value || '');
+                if (txt !== '提交' && txt !== '保存' && txt !== '确认') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                return true;
+              }
+              return false;
+            }
+            function isOnlyUsableInputTap(){
+              var list = document.querySelectorAll(
+                'input, textarea, [contenteditable="true"]');
+              var n = 0;
+              for (var i = 0; i < list.length; i++) {
+                var el = list[i];
+                if (el.disabled || el.readOnly) continue;
+                if (el.tagName === 'INPUT') {
+                  var ty = (el.type || 'text').toLowerCase();
+                  if (['hidden','checkbox','radio','file','submit','button','reset','image','password'].indexOf(ty) >= 0) continue;
+                } else if (el.tagName !== 'TEXTAREA' && !el.isContentEditable) {
+                  continue;
+                }
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                n++; if (n > 1) return false;
+              }
+              return n === 1;
+            }
+            function shouldDispatchEnterTap(){
+              if (isSearchLikeBoxTap()) return true;
+              if (isTaskTitlePageTap()) return true;
+              return /^[A-HJ-NPR-Z0-9]{17}$/.test((v || '').toUpperCase())
+                && isOnlyUsableInputTap() && !hasVisibleActionButtonTap();
+            }
+            function dispatchEnterOnceTap(){
+              // 先 inputmode=none 重新 focus（不弹键盘，程序聚焦
+              // 标记防软抑制 focusin 失焦），发 keydown/keypress/
+              // keyup 并 defineProperty 强制 keyCode/which=13，
+              // confirm 对框本身及父级各派发一次，最后 blur
+              // 恢复 inputmode。只发一轮。
+              var oldIM = inp.getAttribute('inputmode');
+              try { inp.setAttribute('inputmode','none'); } catch(err) {}
+              window.__vwmsProgramFocus = true;
+              try { inp.focus(); } catch(err) {}
+              window.__vwmsProgramFocus = false;
+              ['keydown','keypress','keyup'].forEach(function(type){
+                var ev = null;
+                try {
+                  ev = new KeyboardEvent(type, {bubbles:true, cancelable:true,
+                    key:'Enter', code:'Enter', keyCode:13, which:13});
+                } catch(err) { ev = null; }
+                if (!ev) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); }
+                try { Object.defineProperty(ev, 'keyCode', {get:function(){ return 13; }}); } catch(err) {}
+                try { Object.defineProperty(ev, 'which', {get:function(){ return 13; }}); } catch(err) {}
+                try { inp.dispatchEvent(ev); } catch(err) {}
+              });
+              try { inp.dispatchEvent(
+                new CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(err) {}
+              if (inp.parentElement) {
+                try { inp.parentElement.dispatchEvent(
+                  new CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(err) {}
+              }
+              try { inp.blur(); } catch(err) {}
+              try { if (oldIM === null) inp.removeAttribute('inputmode'); else inp.setAttribute('inputmode', oldIM); } catch(err) {}
+            }
             setTimeout(function(){
               if (location.href !== href0) return;
               if (normVal(inp.value) !== normVal(v)) return;
@@ -1446,23 +1636,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 pollNewConfirm();
                 return;
               }
-              var hint = vinHintText(inp);
-              if ((inp.type || '').toLowerCase() === 'search'
-                  || hint.indexOf('搜索') >= 0 || hint.indexOf('查询') >= 0) {
-                ['keydown','keyup'].forEach(function(type){
-                  var ev = null;
-                  try {
-                    ev = new KeyboardEvent(type, {bubbles:true, cancelable:true,
-                      key:'Enter', code:'Enter', keyCode:13, which:13});
-                  } catch(err) { ev = null; }
-                  if (!ev) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); }
-                  try { inp.dispatchEvent(ev); } catch(err) {}
-                });
-                if (inp.parentElement) {
-                  try { inp.parentElement.dispatchEvent(
-                    new CustomEvent('confirm', {bubbles:true, detail:{value:v}})); } catch(err) {}
-                }
-              }
+              if (shouldDispatchEnterTap()) dispatchEnterOnceTap();
               pollNewConfirm();
             }, 150);
           }
