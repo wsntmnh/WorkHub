@@ -349,7 +349,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     }
 
     func showToast(_ text: String, success: Bool = false) {
-        if success { return } // 1.7.46：成功/自动填入提示关闭，只留失败警告
+        // 1.7.46：全部操作界面成功/填入/信息提示关闭；
+        // 只保留必须核对的安全停住/失败警告。
+        let keep = ["不一致","未自动确认","未成功","失败","请核对","请手动","没找到","没反应","请输入验证码","不自动填入","长按粘贴","长按输入框粘贴","正在打开页面","请稍候"]
+        if success || !keep.contains(where: { text.contains($0) }) { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.toast = text
@@ -2113,13 +2116,13 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     (function(){
       if (window.__whHideSuccessToast) return; window.__whHideSuccessToast = true;
       var st = document.createElement('style');
-      st.textContent = '.van-toast,.uni-toast,.uni-simple-toast,.el-message--success,.ant-message-success{color:transparent!important;background:transparent!important;box-shadow:none!important;pointer-events:none!important}.van-toast *,.uni-toast *,.uni-simple-toast *{color:transparent!important;background:transparent!important}';
+      st.textContent = '.van-toast,.uni-toast,.uni-simple-toast,.el-message,.ant-message,.toast,.Toast,[class*="-toast"],[class*="Toast"]{color:transparent!important;background:transparent!important;box-shadow:none!important;pointer-events:none!important}.van-toast *,.uni-toast *,.uni-simple-toast *{color:transparent!important;background:transparent!important}';
       (document.head || document.documentElement).appendChild(st);
       function hide(){
         var els = document.querySelectorAll('div,span,p');
         for (var i=0;i<els.length;i++){
           var e=els[i], t=(e.textContent||'').replace(/\\s+/g,'');
-          if (t==='操作成功'||t==='提交成功'||t==='保存成功'||t==='成功'){
+          if (t==='操作成功'||t==='提交成功'||t==='保存成功'||t==='成功'||t.indexOf('已自动填入')===0||t.indexOf('已填入')===0){
             var r=e.getBoundingClientRect();
             if (r.width>0 && r.width<420 && r.height>0 && r.height<160){
               var box=e;
