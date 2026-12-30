@@ -166,6 +166,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 靠「填入后宽限期仍含本次后 6 位」判定本次成功（见监听）。
     private var offlineFillSucceededAt: Date?
     private var offlineTransferWatchTask: Task<Void, Never>?
+    /// 下线驳运手动结束成功监听（1.7.45）：只监听不代点，
+    /// 成功后自动退回下线管理；新一次点按作废旧监听。
+    private var endTransferWatchTask: Task<Void, Never>?
+    private var endTransferToken = 0
     /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
     /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
     @Published var rememberedRoutes: [String: String] =
@@ -261,6 +265,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                             enabled: UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")),
                          injectionTime: .atDocumentEnd,
                          forMainFrameOnly: false))
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.endTransferScript,
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: true))
         webView = WKWebView(frame: .zero, configuration: config)
         // 强制浅色白底：刚打开顶部不要黑底，立即生效。
         webView.overrideUserInterfaceStyle = .light
@@ -708,6 +716,344 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             self.showToast("未找到\(transferTitle) VIN 输入框，请手动填入 \(value)")
         }
     }
+
+    // MARK: 下线驳运手动结束 → 自动退回下线管理（1.7.45）
+
+    /// 只监听 Ws 手动点「结束驳运」（脚本只认 isTrusted 真实点按，
+    /// 不代点、不拦截）：点后轮询页面，成功信号任一才退回下线
+    /// 管理——新出现成功提示、页面已离开下线驳运、或结束按钮
+    /// 持续消失且无加载/确认弹窗；出现失败提示或超时不返回。
+    /// 若点了结束先弹确认框，等 Ws 手动确认（不自动点确认），
+    /// 监听自动延长；取消确认则静默停。
+    func handleEndTransferTap() {
+        endTransferToken += 1
+        let token = endTransferToken
+        endTransferWatchTask?.cancel()
+        endTransferWatchTask = Task { @MainActor [weak self] in
+            let started = Date()
+            var deadline = started.addingTimeInterval(30)
+            var sawConfirmDialog = false
+            var confirmGoneAt: Date?
+            var endGonePolls = 0
+            while Date() < deadline {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+                guard let self, self.endTransferToken == token else { return }
+                let snap = await self.endTransferSnapshot()
+                if Task.isCancelled { return }
+                guard self.endTransferToken == token, let snap else { continue }
+                let title = snap["title"] ?? ""
+                if snap["failure"] == "1" {
+                    self.showToast("结束驳运未成功，未自动返回")
+                    return
+                }
+                if title == "下线管理" {
+                    self.showToast("已退回下线管理")
+                    return
+                }
+                if snap["confirmDialog"] == "1" {
+                    sawConfirmDialog = true
+                    confirmGoneAt = nil
+                    deadline = max(deadline, Date().addingTimeInterval(60))
+                    endGonePolls = 0
+                    continue
+                }
+                if sawConfirmDialog, confirmGoneAt == nil {
+                    confirmGoneAt = Date()
+                }
+                let elapsed = Date().timeIntervalSince(started)
+                if snap["success"] == "1" {
+                    self.returnToOfflineManagement(token: token)
+                    return
+                }
+                // 页面已离开下线驳运（标题变成其它页）且无失败：算成功。
+                if elapsed > 0.6, !title.isEmpty, title != "下线驳运" {
+                    self.returnToOfflineManagement(token: token)
+                    return
+                }
+                // 结束按钮持续消失 ≥1.6 秒、无加载：卡片已结束。
+                if elapsed > 0.6, snap["hasEnd"] == "0", snap["loading"] == "0" {
+                    endGonePolls += 1
+                    if endGonePolls >= 8 {
+                        self.returnToOfflineManagement(token: token)
+                        return
+                    }
+                } else {
+                    endGonePolls = 0
+                }
+                // 确认框消失 3 秒仍无成功信号：多半是取消，静默停。
+                if let gone = confirmGoneAt,
+                   Date().timeIntervalSince(gone) > 3,
+                   snap["hasEnd"] == "1" {
+                    return
+                }
+            }
+        }
+    }
+
+    private func endTransferSnapshot() async -> [String: String]? {
+        let js = """
+        (function(){
+          function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          function visible(el){
+            if (!el || !el.getBoundingClientRect) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+          }
+          var title = '';
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', '.van-nav-bar .van-ellipsis'];
+          for (var s = 0; s < sels.length && !title; s++) {
+            var els = [];
+            try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+            for (var j = 0; j < els.length; j++) {
+              if (visible(els[j])) {
+                title = norm(els[j].innerText || els[j].textContent || '');
+                if (title) break;
+              }
+            }
+          }
+          if (!title) {
+            var topLimit = (window.innerHeight || 0) * 0.18;
+            var all = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+            for (var k = 0; k < all.length; k++) {
+              var t = norm(all[k].innerText || all[k].textContent || '');
+              if (t !== '下线驳运' && t !== '下线管理') continue;
+              if (!visible(all[k])) continue;
+              var r = all[k].getBoundingClientRect();
+              if (r.top < 0 || r.top > topLimit) continue;
+              if ((parseFloat(getComputedStyle(all[k]).fontSize) || 0) >= 14) { title = t; break; }
+            }
+          }
+          var hasEnd = false, success = false, failure = false;
+          var cand = document.querySelectorAll('button, a, div, span, p, li');
+          for (var i = 0; i < cand.length; i++) {
+            var el = cand[i];
+            var et = norm(el.innerText || el.textContent || '');
+            if (!et || et.length > 120) continue;
+            if (!visible(el)) continue;
+            if (et === '结束驳运') hasEnd = true;
+            if (el.getAttribute('data-vwms-old-result')) continue;
+            var childSame = false;
+            for (var ch = 0; ch < el.children.length; ch++) {
+              if (norm(el.children[ch].innerText || el.children[ch].textContent || '') === et) {
+                childSame = true; break;
+              }
+            }
+            if (childSame) continue;
+            if (et.length <= 40 &&
+                (et.indexOf('结束成功') >= 0 || et.indexOf('驳运成功') >= 0 ||
+                 et.indexOf('操作成功') >= 0 || et.indexOf('提交成功') >= 0 ||
+                 et === '成功' || et.indexOf('已结束') >= 0)) success = true;
+            if (et.length <= 60 &&
+                (et.indexOf('结束失败') >= 0 || et.indexOf('操作失败') >= 0 ||
+                 et.indexOf('提交失败') >= 0)) failure = true;
+          }
+          var confirmDialog = false;
+          var dialogs = document.querySelectorAll(
+            '.van-dialog, [class*="dialog"], [class*="Dialog"], [role="dialog"], .van-popup');
+          for (var d = 0; d < dialogs.length; d++) {
+            if (!visible(dialogs[d])) continue;
+            var dt = norm(dialogs[d].innerText || dialogs[d].textContent || '');
+            if (dt.indexOf('确认') >= 0 && dt.indexOf('取消') >= 0) {
+              confirmDialog = true; break;
+            }
+          }
+          var loading = false;
+          var loads = document.querySelectorAll(
+            '.van-loading, [class*="loading"], [class*="Loading"]');
+          for (var l = 0; l < loads.length; l++) {
+            if (visible(loads[l])) { loading = true; break; }
+          }
+          return { title: title,
+                   hasEnd: hasEnd ? '1' : '0',
+                   success: success ? '1' : '0',
+                   failure: failure ? '1' : '0',
+                   confirmDialog: confirmDialog ? '1' : '0',
+                   loading: loading ? '1' : '0' };
+        })()
+        """
+        return await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(js) { result, _ in
+                DispatchQueue.main.async {
+                    continuation.resume(returning: result as? [String: String])
+                }
+            }
+        }
+    }
+
+    /// 退回下线管理：点页面返回箭头（最多 3 级）/找「下线管理」
+    /// 入口点击，标题确认到达才算成功；已在下线管理直接提示。
+    private func returnToOfflineManagement(token: Int) {
+        let body = """
+        function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+        function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+        function visible(el){
+          if (!el || !el.getBoundingClientRect) return false;
+          var r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          var st = getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        }
+        function topTitleIs(wantText){
+          var want = norm(wantText);
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', '.van-nav-bar .van-ellipsis'];
+          for (var s = 0; s < sels.length; s++) {
+            var els = [];
+            try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+            for (var i = 0; i < els.length; i++) {
+              if (visible(els[i]) &&
+                  norm(els[i].innerText || els[i].textContent || '') === want) return true;
+            }
+          }
+          var topLimit = (window.innerHeight || 0) * 0.18;
+          var all = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav, section, a');
+          for (var k = 0; k < all.length; k++) {
+            if (norm(all[k].innerText || all[k].textContent || '') !== want) continue;
+            if (!visible(all[k])) continue;
+            var r = all[k].getBoundingClientRect();
+            if (r.top < 0 || r.top > topLimit) continue;
+            if ((parseFloat(getComputedStyle(all[k]).fontSize) || 0) >= 14) return true;
+          }
+          return false;
+        }
+        function tap(el){
+          try { el.scrollIntoView({block: 'center'}); } catch(e) {}
+          var r = el.getBoundingClientRect();
+          var x = r.left + r.width / 2, y = r.top + r.height / 2;
+          try {
+            el.dispatchEvent(new MouseEvent('click',
+              {bubbles: true, cancelable: true, composed: true,
+               clientX: x, clientY: y, button: 0, buttons: 1, view: window}));
+          } catch(e) { try { el.click(); } catch(e2) {} }
+        }
+        async function waitTitle(ms){
+          var waited = 0;
+          while (waited <= ms) {
+            if (topTitleIs('下线管理')) return true;
+            await sleep(60);
+            waited += 60;
+          }
+          return topTitleIs('下线管理');
+        }
+        if (topTitleIs('下线管理')) return 'ok';
+        for (var back = 0; back < 3; back++) {
+          var sels = ['.van-nav-bar__left', '.van-icon-arrow-left',
+                      '[class*="nav-bar__left"]', '[class*="icon-arrow-left"]',
+                      '.van-nav-bar .van-icon'];
+          var tapped = false;
+          for (var s = 0; s < sels.length && !tapped; s++) {
+            var els = [];
+            try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+            for (var i = 0; i < els.length; i++) {
+              if (visible(els[i])) { tap(els[i]); tapped = true; break; }
+            }
+          }
+          if (!tapped) { try { history.back(); } catch(e) {} }
+          if (await waitTitle(1500)) return 'ok';
+          if (topTitleIs('下线驳运')) continue;
+          // 已退到其它页：找「下线管理」入口点进去。
+          var all = document.querySelectorAll('a, button, div, span, li, p, section');
+          var best = null;
+          for (var j = 0; j < all.length; j++) {
+            var t = norm(all[j].innerText || all[j].textContent || '');
+            if (t !== '下线管理' || !visible(all[j])) continue;
+            var rr = all[j].getBoundingClientRect();
+            if (!best || rr.width * rr.height < best.area) {
+              best = { el: all[j], area: rr.width * rr.height };
+            }
+          }
+          if (best) {
+            tap(best.el);
+            if (await waitTitle(2000)) return 'ok';
+          }
+        }
+        return topTitleIs('下线管理') ? 'ok' : 'fail';
+        """
+        webView.callAsyncJavaScript(body, arguments: [:], in: nil, in: .page) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.endTransferToken == token else { return }
+                if case .success(let value) = result, (value as? String) == "ok" {
+                    self.showToast("结束驳运成功，已退回下线管理")
+                } else {
+                    self.showToast("结束驳运成功，请手动返回下线管理")
+                }
+            }
+        }
+    }
+
+    /// 监听手动点「结束驳运」：只认下线驳运页标题下的真实点按，
+    /// 点前给已有成功/失败提示打标记（旧提示不算本次结果），
+    /// 不拦截、不代点，网页原流程照常。
+    static let endTransferScript = """
+    (function(){
+      if (window.__vwmsEndTransferInstalled) return;
+      window.__vwmsEndTransferInstalled = true;
+      function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+      function visible(el){
+        if (!el || !el.getBoundingClientRect) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+      }
+      function topTitleIs(want){
+        var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                    '[class*="navbar__title"]', '[class*="navBar__title"]',
+                    '[class*="nav-title"]', '[class*="page-title"]',
+                    '[class*="header-title"]', '.van-nav-bar .van-ellipsis'];
+        for (var s = 0; s < sels.length; s++) {
+          var els = [];
+          try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+          for (var i = 0; i < els.length; i++) {
+            if (visible(els[i]) &&
+                norm(els[i].innerText || els[i].textContent || '') === want) return true;
+          }
+        }
+        var topLimit = (window.innerHeight || 0) * 0.18;
+        var all = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+        for (var k = 0; k < all.length; k++) {
+          if (norm(all[k].innerText || all[k].textContent || '') !== want) continue;
+          if (!visible(all[k])) continue;
+          var r = all[k].getBoundingClientRect();
+          if (r.top < 0 || r.top > topLimit) continue;
+          if ((parseFloat(getComputedStyle(all[k]).fontSize) || 0) >= 14) return true;
+        }
+        return false;
+      }
+      document.addEventListener('click', function(ev){
+        try {
+          if (!ev.isTrusted) return;
+          var cur = ev.target, hit = false;
+          for (var d = 0; d < 5 && cur; d++) {
+            if (norm(cur.innerText || cur.textContent || '') === '结束驳运') {
+              hit = true; break;
+            }
+            cur = cur.parentElement;
+          }
+          if (!hit) return;
+          if (!topTitleIs('下线驳运')) return;
+          var cand = document.querySelectorAll('div, span, p, li');
+          for (var i = 0; i < cand.length; i++) {
+            var et = norm(cand[i].innerText || cand[i].textContent || '');
+            if (et.length <= 60 &&
+                (et.indexOf('成功') >= 0 || et.indexOf('失败') >= 0 ||
+                 et.indexOf('已结束') >= 0)) {
+              try { cand[i].setAttribute('data-vwms-old-result', '1'); } catch(e) {}
+            }
+          }
+          window.webkit.messageHandlers.vwmsCred.postMessage({type: 'endTransferTap'});
+        } catch(e) {}
+      }, true);
+    })()
+    """
 
     private func performFillScannedValue(_ value: String, fullVin: String, scanToken: Int,
                                          offlineBaseline: String?,
@@ -2548,6 +2894,8 @@ extension VWMSWebViewModel: WKScriptMessageHandler {
                 self.vinTapDiag = "上汽检测：" + msg
             } else if type == "vinTapScan" {
                 self.handleVinTapScanRequest()
+            } else if type == "endTransferTap" {
+                self.handleEndTransferTap()
             } else if type == "manualLoginEdit" {
                 self.lastManualLoginEditAt = Date()
             } else if type == "inside" {
