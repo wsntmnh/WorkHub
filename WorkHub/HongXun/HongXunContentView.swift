@@ -188,6 +188,10 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.addUserScript(
+            WKUserScript(source: Self.hideSuccessToastScript,
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: false))
+        config.userContentController.addUserScript(
             WKUserScript(source: Self.credentialScript,
                          injectionTime: .atDocumentEnd,
                          forMainFrameOnly: false))
@@ -278,6 +282,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
     }
 
     func showToast(_ text: String, success: Bool = false) {
+        if success { return } // 1.7.46：成功/自动填入提示关闭，只留失败警告
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.toast = text
@@ -2132,6 +2137,38 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
 
     /// 注入网页：检测密码框；点登录/提交/回车时把账号密码发给原生；
     /// 密码框出现时通知原生自动填充。只在上汽域名页面由原生侧校验接收。
+
+    /// 1.7.46：隐藏网页自带成功 toast（操作成功等），只透明化
+    /// 不删 DOM、不 display:none，结束驳运成功检测仍能读到文字；
+    /// 失败/警告 toast 不动。
+    static let hideSuccessToastScript = """
+    (function(){
+      if (window.__whHideSuccessToast) return; window.__whHideSuccessToast = true;
+      var st = document.createElement('style');
+      st.textContent = '.van-toast,.uni-toast,.uni-simple-toast,.el-message--success,.ant-message-success{color:transparent!important;background:transparent!important;box-shadow:none!important;pointer-events:none!important}.van-toast *,.uni-toast *,.uni-simple-toast *{color:transparent!important;background:transparent!important}';
+      (document.head || document.documentElement).appendChild(st);
+      function hide(){
+        var els = document.querySelectorAll('div,span,p');
+        for (var i=0;i<els.length;i++){
+          var e=els[i], t=(e.textContent||'').replace(/\\s+/g,'');
+          if (t==='操作成功'||t==='提交成功'||t==='保存成功'||t==='成功'){
+            var r=e.getBoundingClientRect();
+            if (r.width>0 && r.width<420 && r.height>0 && r.height<160){
+              var box=e;
+              for(var k=0;k<3 && box.parentElement;k++){ var pr=box.parentElement.getBoundingClientRect(); if(pr.width<460&&pr.height<200) box=box.parentElement; else break; }
+              box.style.setProperty('color','transparent','important');
+              box.style.setProperty('background','transparent','important');
+              box.style.setProperty('box-shadow','none','important');
+              box.style.setProperty('pointer-events','none','important');
+            }
+          }
+        }
+      }
+      hide();
+      try{ new MutationObserver(hide).observe(document.documentElement,{childList:true,subtree:true}); }catch(e){}
+    })();
+    """
+
     static let credentialScript = """
     (function(){
       if (window.__hongxunCredInstalled) return;
