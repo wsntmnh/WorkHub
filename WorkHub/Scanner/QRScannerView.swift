@@ -279,6 +279,14 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
             name: Notification.Name("WorkHub.tabChanged"),
             object: nil
         )
+        // 内存警告（根视图转发）：停相机释放帧缓冲，稍后仍在
+        // 扫码模块则自动恢复，不动记录/登录/设置
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(workHubMemoryWarning),
+            name: Notification.Name("WorkHub.memoryWarning"),
+            object: nil
+        )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appDidEnterBackground),
@@ -451,6 +459,26 @@ class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsD
             }
             if desiredTorchOn { setTorch(on: false) }
             stopSessionIfNeeded()
+        }
+    }
+
+    /// 内存警告：立即停相机+关灯释放帧缓冲（jetsam 前降内存）；
+    /// 拍照进行中按失败收尾解锁。1 秒后若仍在扫码模块且此前
+    /// 相机在运行、未处于扫码锁定，自动恢复取景，用户不用重进。
+    @objc private func workHubMemoryWarning() {
+        let wasRunning = wantsSessionRunning
+        if isCapturingPhoto {
+            failPendingCapture(message: "内存不足，拍照未完成，请重试")
+        }
+        if desiredTorchOn { setTorch(on: false) }
+        stopSessionIfNeeded()
+        guard wasRunning else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, ScannerModuleGate.shared.isActive else { return }
+            self.scanLock.lock()
+            let shouldStart = !self.hasScanned
+            self.scanLock.unlock()
+            if shouldStart { self.startSessionIfNeeded() }
         }
     }
 
