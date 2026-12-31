@@ -3478,6 +3478,7 @@ struct HongXunContentView: View, Equatable {
     @State private var showingAccount = false
     @State private var showingRecords = false
     @State private var confirmingClearRecords = false
+    @State private var recordSearchText = ""
     /// 检测提示开关在主页设置里，读同一键实时生效（模块常驻不重建）。
     @AppStorage("hongxun.diag.enabled") private var diagEnabled = false
 
@@ -3583,14 +3584,28 @@ struct HongXunContentView: View, Equatable {
     }
 
 
+    /// 扫码记录搜索：完整车架号、后6位或任意片段均可，
+    /// 不区分大小写，忽略首尾空格，输入即实时过滤。
+    private var filteredScanRecords: [HongXunWebViewModel.ScanRecord] {
+        let query = recordSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return model.scanRecords }
+        return model.scanRecords.filter {
+            $0.vin.localizedCaseInsensitiveContains(query)
+                || $0.last6.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     private var recordsSheet: some View {
         NavigationStack {
             List {
                 if model.scanRecords.isEmpty {
                     Text("还没有扫码记录。扫码成功后自动保存在本机。")
                         .foregroundStyle(.secondary)
+                } else if filteredScanRecords.isEmpty {
+                    Text("没有找到包含「\(recordSearchText)」的车架号记录。")
+                        .foregroundStyle(.secondary)
                 }
-                ForEach(model.scanRecords) { record in
+                ForEach(filteredScanRecords) { record in
                     Button {
                         UIPasteboard.general.string = record.vin
                         model.showToast("已复制 \(record.vin)")
@@ -3609,12 +3624,15 @@ struct HongXunContentView: View, Equatable {
                     }
                 }
                 .onDelete { offsets in
-                    model.scanRecords.remove(atOffsets: offsets)
+                    // 搜索过滤后 offsets 对应过滤结果，按 id 删原记录。
+                    let ids = offsets.map { filteredScanRecords[$0].id }
+                    model.scanRecords.removeAll { ids.contains($0.id) }
                     model.saveScanRecords()
                 }
             }
             .navigationTitle("扫码记录")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $recordSearchText, prompt: "搜索车架号（完整/后6位/片段）")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !model.scanRecords.isEmpty {
