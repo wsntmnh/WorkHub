@@ -536,6 +536,547 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
             }
         }
     }
+
+    // MARK: - 扫码搜索（1.7.53）
+    /// 扫 VIN 后在腾讯文档表格内查找定位的结果提示（非阻塞小卡片，
+    /// 几秒自动消失）；全部路线失败时弹诊断供截图。
+    @Published var scanSearchToast: String?
+    @Published var scanSearchDiagnose: String?
+    @Published var isScanSearching = false
+    private var scanSearchToken = 0
+
+    /// 多路兜底查找：腾讯表格多半 canvas 渲染、DOM 里没有单元格文本，
+    /// 所以依次试 ①DOM 文本查找滚动高亮 ②合成 Ctrl+F / Cmd+F 打开
+    /// 腾讯查找框填 VIN 回车 ③点页面「查找」入口再填 ④名称框/定位输入。
+    /// 全部失败弹诊断（canvas 数 / DOM 命中 / 查找框是否出现等）。
+    /// 只查找定位，不改表格内容：填的只认查找框/定位框，绝不往
+    /// 单元格编辑框里填（认不准就不填）。
+    func searchScannedVin(_ vin: String) {
+        scanSearchToken += 1
+        let token = scanSearchToken
+        isScanSearching = true
+        scanSearchToast = nil
+        var lines: [String] = []
+        var findBoxAppeared = false
+        var domHits = 0
+        var canvasCount = 0
+
+        func finish(toast: String) {
+            guard token == scanSearchToken else { return }
+            isScanSearching = false
+            scanSearchToast = toast
+            UINotificationFeedbackGenerator().notificationOccurred(
+                toast.hasPrefix("找到") ? .success : .warning)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, token == self.scanSearchToken else { return }
+                self.scanSearchToast = nil
+            }
+        }
+        func failAll() {
+            guard token == scanSearchToken else { return }
+            isScanSearching = false
+            // 兜底：把扫到的车架号复制好，用户可手动打开查找框粘贴。
+            UIPasteboard.general.string = vin
+            lines.append("canvas 数：\(canvasCount)，DOM 命中：\(domHits) 处")
+            lines.append("查找框：\(findBoxAppeared ? "出现过但没确认到结果" : "没出现")")
+            lines.append("模式：\(useDesktopUA ? "电脑版" : "手机版")（电脑版查找框更容易打开，可点底栏切电脑版再试）")
+            lines.append("扫到的车架号已复制，可手动打开腾讯查找框粘贴查找。")
+            lines.append("请截图发我看诊断。")
+            scanSearchDiagnose = "扫码搜索没定位到。\n" + lines.joined(separator: "\n")
+        }
+        func num(_ d: [String: Any], _ k: String) -> Int {
+            (d[k] as? NSNumber)?.intValue ?? 0
+        }
+        func after(_ delay: Double, _ work: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard token == self.scanSearchToken else { return }
+                work()
+            }
+        }
+        // 第④路：名称框/定位输入，填完看结果，确认不到就报诊断。
+        func tryNameBox() {
+            runScanSearchStage("namebox", vin: vin) { r in
+                if r["filled"] as? Bool == true {
+                    lines.append("④名称框/定位：已填入（\(r["desc"] as? String ?? "")），等确认")
+                    after(0.9) {
+                        runScanSearchStage("checkresult", vin: vin) { c in
+                            if c["verdict"] as? String == "found" {
+                                finish(toast: "找到：已定位（\(c["detail"] as? String ?? "定位框")）")
+                            } else {
+                                lines.append("④名称框/定位：填了但没确认到定位")
+                                failAll()
+                            }
+                        }
+                    }
+                } else {
+                    lines.append("④名称框/定位：没找到可填的定位框")
+                    failAll()
+                }
+            }
+        }
+        // 查找框填完后看结果：明确找到/明确未找到都直接提示，
+        // 确认不到才走下一路。
+        func checkAfterFill(route: String, next: @escaping () -> Void) {
+            after(0.9) {
+                runScanSearchStage("checkresult", vin: vin) { c in
+                    let verdict = c["verdict"] as? String ?? "unknown"
+                    let detail = c["detail"] as? String ?? ""
+                    if verdict == "found" {
+                        finish(toast: "找到：已定位（\(detail.isEmpty ? route : detail)）")
+                    } else if verdict == "notfound" {
+                        finish(toast: "未找到：当前表格里没有这辆车（\(detail.isEmpty ? route : detail)）")
+                    } else {
+                        lines.append("\(route)：查找框填了，结果没确认到（\(detail)）")
+                        next()
+                    }
+                }
+            }
+        }
+        func tryFillFindBox(route: String, next: @escaping () -> Void) {
+            runScanSearchStage("fillfind", vin: vin) { r in
+                if r["filled"] as? Bool == true {
+                    findBoxAppeared = true
+                    checkAfterFill(route: route, next: next)
+                } else {
+                    lines.append("\(route)：查找框没出现（候选输入框 \(num(r, "candidates")) 个）")
+                    next()
+                }
+            }
+        }
+        // 第③路：点页面里的「查找/搜索」入口，再填出现的查找框。
+        func tryClickMenu() {
+            runScanSearchStage("clickmenu", vin: vin) { r in
+                if r["clicked"] as? Bool == true {
+                    after(0.7) { tryFillFindBox(route: "③点查找入口", next: tryNameBox) }
+                } else {
+                    lines.append("③点查找入口：页面里没找到查找按钮")
+                    tryNameBox()
+                }
+            }
+        }
+        // 第②路：合成 Ctrl+F，查找框没出现再试 Cmd+F。
+        func tryFindShortcut() {
+            runScanSearchStage("ctrlf", vin: vin) { _ in
+                after(0.7) {
+                    tryFillFindBox(route: "②Ctrl+F 查找框") {
+                        runScanSearchStage("metaf", vin: vin) { _ in
+                            after(0.7) { tryFillFindBox(route: "②Cmd+F 查找框", next: tryClickMenu) }
+                        }
+                    }
+                }
+            }
+        }
+        // 第①路：DOM 文本查找（完整 VIN，找不到再试后 6 位）。
+        runScanSearchStage("dom", vin: vin) { r in
+            canvasCount = num(r, "canvas")
+            domHits = num(r, "found")
+            if domHits > 0 {
+                let kind = (r["match"] as? String) == "last6" ? "后6位" : "完整车架号"
+                finish(toast: "找到：表中 \(domHits) 处（\(kind)），已滚动定位高亮")
+            } else {
+                lines.append("①DOM 文本：没命中（canvas \(canvasCount) 个，输入框 \(num(r, "inputs")) 个，iframe \(num(r, "iframes")) 个）")
+                tryFindShortcut()
+            }
+        }
+    }
+
+    /// 跑一个查找阶段的 JS，返回解析好的字典（失败返回空字典）。
+    private func runScanSearchStage(_ stage: String, vin: String,
+                                    completion: @escaping ([String: Any]) -> Void) {
+        guard let data = try? JSONEncoder().encode(vin),
+              let vinJSON = String(data: data, encoding: .utf8) else {
+            completion([:])
+            return
+        }
+        let js = Self.scanSearchScript
+            .replacingOccurrences(of: "__VIN_JSON__", with: vinJSON)
+            .replacingOccurrences(of: "__STAGE__", with: stage)
+        webView.evaluateJavaScript(js) { result, _ in
+            DispatchQueue.main.async {
+                guard let s = result as? String,
+                      let d = s.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: d),
+                      let dict = obj as? [String: Any] else {
+                    completion([:])
+                    return
+                }
+                completion(dict)
+            }
+        }
+    }
+
+    /// 扫码搜索注入脚本：一个脚本按 stage 分路跑，统一回 JSON 字符串。
+    /// 主文档 + 同源 iframe 都查；跨域 iframe 跳过。
+    private static let scanSearchScript = """
+    (function () {
+      var VIN = __VIN_JSON__;
+      var STAGE = '__STAGE__';
+      var LAST6 = VIN.slice(-6);
+      function docs() {
+        var out = [];
+        (function walk(win, depth) {
+          try {
+            if (!win || !win.document || depth > 3) return;
+            out.push(win);
+            var frs = win.frames;
+            for (var i = 0; i < frs.length; i++) walk(frs[i], depth + 1);
+          } catch (e) {}
+        })(window, 0);
+        return out;
+      }
+      function visible(el) {
+        try {
+          var r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          var st = getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden'
+            && parseFloat(st.opacity || '1') > 0;
+        } catch (e) { return false; }
+      }
+      function meta(el) {
+        try {
+          return ((el.getAttribute && (el.getAttribute('placeholder') || '')) + ' '
+            + (el.getAttribute && (el.getAttribute('aria-label') || '')) + ' '
+            + (el.getAttribute && (el.getAttribute('title') || '')) + ' '
+            + (el.className || '') + ' ' + (el.id || '')).toLowerCase();
+        } catch (e) { return ''; }
+      }
+      function desc(el) {
+        try {
+          var s = (el.tagName || '?').toLowerCase();
+          if (el.id) s += '#' + String(el.id).slice(0, 24);
+          var c = (el.className || '').toString().split(' ').join('.').slice(0, 36);
+          if (c) s += '.' + c;
+          var ph = el.getAttribute && el.getAttribute('placeholder');
+          if (ph) s += ' placeholder=' + String(ph).slice(0, 20);
+          return s;
+        } catch (e) { return '?'; }
+      }
+      function sig(el) {
+        return (el.tagName || '') + '|' + (el.id || '') + '|'
+          + (el.className || '').toString().slice(0, 60) + '|'
+          + ((el.getAttribute && el.getAttribute('placeholder')) || '') + '|'
+          + ((el.getAttribute && el.getAttribute('aria-label')) || '');
+      }
+      function inputsOf(win) {
+        try {
+          return Array.prototype.slice.call(
+            win.document.querySelectorAll('input, textarea, [contenteditable="true"]'));
+        } catch (e) { return []; }
+      }
+      function isFindLike(el) {
+        var m = meta(el);
+        return /查找|搜索|find|search/.test(m)
+          || ((el.getAttribute && el.getAttribute('type')) === 'search');
+      }
+      function isNameBoxLike(el) {
+        return /名称框|name.?box|定位|转到|goto|cell.?ref/.test(meta(el));
+      }
+      function isBadInput(el) {
+        var type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+        if (['password', 'hidden', 'checkbox', 'radio', 'file', 'submit', 'button'].indexOf(type) !== -1) return true;
+        if (el.disabled || el.readOnly) return true;
+        var m = meta(el);
+        return /账号|密码|验证码|account|password|captcha|公式|formula/.test(m);
+      }
+      function highlight(el) {
+        try {
+          el.scrollIntoView({block: 'center', inline: 'center'});
+          var oldOutline = el.style.outline, oldBg = el.style.backgroundColor;
+          el.style.outline = '3px solid #ff9500';
+          el.style.backgroundColor = 'rgba(255,149,0,0.35)';
+          setTimeout(function () {
+            try { el.style.outline = oldOutline; el.style.backgroundColor = oldBg; } catch (e) {}
+          }, 4000);
+        } catch (e) {}
+      }
+      function fillInput(win, el, text) {
+        try { el.focus({preventScroll: false}); } catch (e) { try { el.focus(); } catch (e2) {} }
+        var tag = (el.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA') {
+          try { el.select(); } catch (e) {}
+          try {
+            var proto = tag === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype
+                                           : win.HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, text);
+          } catch (e) { el.value = text; }
+          try {
+            el.dispatchEvent(new win.InputEvent('input',
+              {bubbles: true, inputType: 'insertText', data: text}));
+          } catch (e) { el.dispatchEvent(new win.Event('input', {bubbles: true})); }
+          el.dispatchEvent(new win.Event('change', {bubbles: true}));
+        } else if (el.isContentEditable) {
+          try {
+            var sel = win.getSelection();
+            var range = win.document.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges(); sel.addRange(range);
+          } catch (e) {}
+          try { win.document.execCommand('insertText', false, text); } catch (e) {}
+        }
+        ['keydown', 'keypress', 'keyup'].forEach(function (t) {
+          try {
+            var ev = new win.KeyboardEvent(t,
+              {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true});
+            try {
+              Object.defineProperty(ev, 'keyCode', {get: function () { return 13; }});
+              Object.defineProperty(ev, 'which', {get: function () { return 13; }});
+            } catch (e) {}
+            el.dispatchEvent(ev);
+          } catch (e) {}
+        });
+      }
+      function clickNext(win, el) {
+        var node = el;
+        for (var level = 0; level < 4 && node; level++) {
+          try {
+            var btns = node.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < btns.length; i++) {
+              var t = ((btns[i].innerText || btns[i].textContent || '') + ' '
+                + (btns[i].getAttribute && (btns[i].getAttribute('aria-label') || ''))).trim();
+              if (/^(下一个|查找下一个|查找|搜索|find next|next)$/i.test(t) && visible(btns[i])) {
+                btns[i].click();
+                return true;
+              }
+            }
+          } catch (e) {}
+          node = node.parentElement;
+        }
+        return false;
+      }
+      function counts() {
+        var canvas = 0, inputs = 0, frames = 0;
+        docs().forEach(function (win) {
+          try {
+            canvas += win.document.querySelectorAll('canvas').length;
+            inputs += inputsOf(win).filter(visible).length;
+            frames += win.frames.length;
+          } catch (e) {}
+        });
+        return {canvas: canvas, inputs: inputs, iframes: frames};
+      }
+      try {
+        if (STAGE === 'dom') {
+          var c0 = counts();
+          var needles = [{text: VIN, kind: 'full'}, {text: LAST6, kind: 'last6'}];
+          for (var n = 0; n < needles.length; n++) {
+            var needle = needles[n].text, found = 0, firstEl = null, firstNode = null, firstIdx = -1;
+            docs().forEach(function (win) {
+              var doc = win.document;
+              try {
+                var walker = doc.createTreeWalker(doc.body || doc, 4, null);
+                var node, seen = 0;
+                while ((node = walker.nextNode()) && seen < 30000) {
+                  seen++;
+                  var parent = node.parentElement;
+                  if (!parent) continue;
+                  var ptag = (parent.tagName || '').toUpperCase();
+                  if (ptag === 'SCRIPT' || ptag === 'STYLE' || ptag === 'TEXTAREA') continue;
+                  var txt = (node.nodeValue || '').toUpperCase();
+                  var idx = txt.indexOf(needle);
+                  while (idx !== -1) {
+                    found++;
+                    if (!firstNode) { firstNode = node; firstEl = parent; firstIdx = idx; }
+                    idx = txt.indexOf(needle, idx + needle.length);
+                  }
+                }
+              } catch (e) {}
+              inputsOf(win).forEach(function (el) {
+                try {
+                  if (isFindLike(el) || isNameBoxLike(el)) return;
+                  var v = (el.value || el.textContent || '').toUpperCase();
+                  if (v.indexOf(needle) !== -1) {
+                    found++;
+                    if (!firstEl) firstEl = el;
+                  }
+                } catch (e) {}
+              });
+              try {
+                var titled = doc.querySelectorAll('[title], [aria-label]');
+                for (var i = 0; i < titled.length && i < 5000; i++) {
+                  var a = (((titled[i].getAttribute('title') || '') + ' '
+                    + (titled[i].getAttribute('aria-label') || ''))).toUpperCase();
+                  if (a.indexOf(needle) !== -1 && !isFindLike(titled[i])) {
+                    found++;
+                    if (!firstEl) firstEl = titled[i];
+                  }
+                }
+              } catch (e) {}
+            });
+            if (found > 0 && firstEl) {
+              highlight(firstEl);
+              if (firstNode) {
+                try {
+                  var win0 = firstEl.ownerDocument.defaultView;
+                  var range = firstEl.ownerDocument.createRange();
+                  range.setStart(firstNode, firstIdx);
+                  range.setEnd(firstNode, firstIdx + needle.length);
+                  var sel = win0.getSelection();
+                  sel.removeAllRanges(); sel.addRange(range);
+                } catch (e) {}
+              }
+              return JSON.stringify({found: found, match: needles[n].kind,
+                canvas: c0.canvas, inputs: c0.inputs, iframes: c0.iframes});
+            }
+          }
+          return JSON.stringify({found: 0, match: '',
+            canvas: c0.canvas, inputs: c0.inputs, iframes: c0.iframes});
+        }
+        if (STAGE === 'ctrlf' || STAGE === 'metaf') {
+          var before = [];
+          docs().forEach(function (win) {
+            inputsOf(win).forEach(function (el) { if (visible(el)) before.push(sig(el)); });
+          });
+          window.__ydbFindBefore = before;
+          var dispatched = 0;
+          docs().forEach(function (win) {
+            var doc = win.document;
+            var targets = [doc, doc.body, doc.activeElement];
+            try {
+              var canvases = doc.querySelectorAll('canvas');
+              for (var i = 0; i < canvases.length; i++) targets.push(canvases[i]);
+              var editors = doc.querySelectorAll(
+                '[class*="editor"], [class*="sheet"], [class*="canvas"], [tabindex]');
+              for (var j = 0; j < editors.length && j < 12; j++) targets.push(editors[j]);
+            } catch (e) {}
+            try {
+              var focusable = doc.querySelector('canvas, [class*="editor"], [class*="sheet"]');
+              if (focusable && focusable.focus) {
+                if (!focusable.hasAttribute('tabindex')) focusable.setAttribute('tabindex', '-1');
+                focusable.focus({preventScroll: true});
+              }
+            } catch (e) {}
+            targets.forEach(function (t) {
+              if (!t || !t.dispatchEvent) return;
+              ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+                try {
+                  var ev = new win.KeyboardEvent(type, {
+                    key: 'f', code: 'KeyF', bubbles: true, cancelable: true,
+                    ctrlKey: STAGE === 'ctrlf', metaKey: STAGE === 'metaf'});
+                  try {
+                    Object.defineProperty(ev, 'keyCode', {get: function () { return 70; }});
+                    Object.defineProperty(ev, 'which', {get: function () { return 70; }});
+                  } catch (e) {}
+                  t.dispatchEvent(ev);
+                  dispatched++;
+                } catch (e) {}
+              });
+            });
+          });
+          return JSON.stringify({dispatched: dispatched});
+        }
+        if (STAGE === 'fillfind') {
+          var beforeSet = window.__ydbFindBefore || [];
+          var best = null, bestScore = -1, bestWin = null, candCount = 0;
+          docs().forEach(function (win) {
+            inputsOf(win).forEach(function (el) {
+              if (!visible(el) || isBadInput(el) || isNameBoxLike(el)) return;
+              candCount++;
+              var score = 0;
+              if (isFindLike(el)) score += 5;
+              if (beforeSet.indexOf(sig(el)) === -1) score += 4;
+              var v = (el.value || el.textContent || '').trim();
+              if (!v) score += 1;
+              try { if (el.getBoundingClientRect().top < 220) score += 1; } catch (e) {}
+              if (score > bestScore) { bestScore = score; best = el; bestWin = win; }
+            });
+          });
+          // 认不准就不填，免得把车架号填进单元格改了表。
+          if (!best || bestScore < 5) {
+            return JSON.stringify({filled: false, candidates: candCount, score: bestScore});
+          }
+          fillInput(bestWin, best, VIN);
+          var clicked = clickNext(bestWin, best);
+          return JSON.stringify({filled: true, desc: desc(best), score: bestScore,
+            candidates: candCount, clickedNext: clicked});
+        }
+        if (STAGE === 'checkresult') {
+          var verdict = 'unknown', detail = '', highlights = 0, firstHi = null;
+          docs().forEach(function (win) {
+            var doc = win.document;
+            try {
+              var marks = doc.querySelectorAll(
+                'mark, [class*="find-highlight"], [class*="search-highlight"], [class*="highlight"]');
+              for (var i = 0; i < marks.length; i++) {
+                if (visible(marks[i])) {
+                  highlights++;
+                  if (!firstHi) firstHi = marks[i];
+                }
+              }
+            } catch (e) {}
+            try {
+              var els = doc.querySelectorAll('div, span, p, label');
+              for (var j = 0; j < els.length && j < 8000; j++) {
+                var el = els[j];
+                if (el.children && el.children.length > 0) continue;
+                var t = (el.innerText || el.textContent || '').trim();
+                if (!t || t.length > 40 || !visible(el)) continue;
+                if (/无结果|未找到|没有找到|找不到|0\\s*个结果|0\\s*\\/\\s*0/.test(t)) {
+                  verdict = 'notfound'; detail = t;
+                } else if (verdict !== 'notfound') {
+                  var m = t.match(/([1-9][0-9]*)\\s*\\/\\s*([1-9][0-9]*)/);
+                  var m2 = t.match(/找到\\s*([1-9][0-9]*)\\s*(个|处|条)/);
+                  if (m) { verdict = 'found'; detail = '第 ' + m[1] + ' / 共 ' + m[2] + ' 处'; }
+                  else if (m2) { verdict = 'found'; detail = '共 ' + m2[1] + ' 处'; }
+                }
+              }
+            } catch (e) {}
+          });
+          if (verdict === 'unknown' && highlights > 0) {
+            verdict = 'found';
+            detail = '高亮 ' + highlights + ' 处';
+          }
+          if (verdict === 'found' && firstHi) highlight(firstHi);
+          return JSON.stringify({verdict: verdict, detail: detail, highlights: highlights});
+        }
+        if (STAGE === 'clickmenu') {
+          var bestBtn = null, bestArea = 1e18;
+          docs().forEach(function (win) {
+            try {
+              var els = win.document.querySelectorAll(
+                'button, [role="button"], a, li, div, span');
+              for (var i = 0; i < els.length && i < 8000; i++) {
+                var el = els[i];
+                var t = (el.innerText || el.textContent || '').trim();
+                if (!/^(查找|查找和替换|搜索|查找\\/替换)$/.test(t)) continue;
+                if (!visible(el)) continue;
+                var r = el.getBoundingClientRect();
+                var area = r.width * r.height;
+                if (area > 0 && area < bestArea) { bestArea = area; bestBtn = el; }
+              }
+            } catch (e) {}
+          });
+          if (!bestBtn) return JSON.stringify({clicked: false});
+          try { bestBtn.click(); } catch (e) { return JSON.stringify({clicked: false}); }
+          return JSON.stringify({clicked: true, desc: desc(bestBtn)});
+        }
+        if (STAGE === 'namebox') {
+          var bestBox = null, bestBoxScore = -1, bestBoxWin = null;
+          docs().forEach(function (win) {
+            inputsOf(win).forEach(function (el) {
+              if (!visible(el) || isBadInput(el) || isFindLike(el)) return;
+              var score = 0;
+              if (isNameBoxLike(el)) score += 6;
+              var v = (el.value || '').trim();
+              try {
+                var r = el.getBoundingClientRect();
+                if (/^[A-Za-z]{1,3}[0-9]+$/.test(v) && r.top < 180 && r.left < 260
+                    && r.width < 200) score += 5;
+              } catch (e) {}
+              if (score > bestBoxScore) { bestBoxScore = score; bestBox = el; bestBoxWin = win; }
+            });
+          });
+          if (!bestBox || bestBoxScore < 5) return JSON.stringify({filled: false});
+          fillInput(bestBoxWin, bestBox, VIN);
+          return JSON.stringify({filled: true, desc: desc(bestBox), score: bestBoxScore});
+        }
+        return JSON.stringify({});
+      } catch (e) {
+        return JSON.stringify({error: String(e && e.message ? e.message : e)});
+      }
+    })()
+    """
+
     private var tipDismissed = false
     private var qrPollTimer: Timer?
 
@@ -1120,6 +1661,9 @@ struct YuDiaoBiaoContentView: View, Equatable {
     @StateObject private var model = YuDiaoBiaoWebViewModel()
     @State private var showDiagnose = false
     @State private var diagnoseText = ""
+    /// 扫码搜索（1.7.53）：扫 VIN 后在表内查找定位。
+    @State private var showingScanSearchScanner = false
+    @State private var showInvalidVinAlert = false
 
     /// 点底栏版本号，跑一次页面诊断（iframe 几个、“APP内打开”
     /// 在不在、顶栏行找没找到、底部按钮找到几个），弹出来看。
@@ -1163,18 +1707,48 @@ struct YuDiaoBiaoContentView: View, Equatable {
                 if !model.barsVisible {
                     VStack {
                         Spacer()
-                        HStack {
+                        HStack(spacing: 10) {
                             Spacer()
+                            Button("扫码搜索") { showingScanSearchScanner = true }
+                                .font(.subheadline)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .shadow(radius: 3)
+                                .disabled(model.isScanSearching)
                             Button("显示") { model.setBarsVisible(true) }
                                 .font(.subheadline)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
                                 .background(.ultraThinMaterial, in: Capsule())
                                 .shadow(radius: 3)
-                                .padding(.trailing, 16)
-                                .padding(.bottom, 28)
                         }
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 28)
                     }
+                }
+                if model.isScanSearching {
+                    ProgressView("正在表中查找…")
+                        .padding()
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                if let toast = model.scanSearchToast {
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(
+                                (toast.hasPrefix("找到") ? Color.green : Color.black)
+                                    .opacity(0.88),
+                                in: Capsule())
+                            .padding(.horizontal, 24)
+                            .padding(.bottom, 76)
+                    }
+                    .allowsHitTesting(false)
                 }
                 if model.isLoading {
                     ProgressView("正在打开文档…")
@@ -1217,6 +1791,42 @@ struct YuDiaoBiaoContentView: View, Equatable {
         } message: {
             Text(model.pasteDiagnose ?? "")
         }
+        .alert("扫码搜索没定位到", isPresented: Binding(
+            get: { model.scanSearchDiagnose != nil },
+            set: { if !$0 { model.scanSearchDiagnose = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(model.scanSearchDiagnose ?? "")
+        }
+        .alert("不是完整车架号", isPresented: $showInvalidVinAlert) {
+            Button("再扫一次") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    showingScanSearchScanner = true
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("扫到的内容校验位不对，不是完整车架号，请对准车架号二维码/条形码重扫。")
+        }
+        .fullScreenCover(isPresented: $showingScanSearchScanner) {
+            // 复用上汽扫码页：只认 17 位 VIN；这里再把一道校验位，
+            // 校验位不对不查找、提示重扫。
+            ScannerView(
+                onScan: { value, _ in
+                    showingScanSearchScanner = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        if ScanRecord.isValidCheckDigit(value) {
+                            model.searchScannedVin(value)
+                        } else {
+                            showInvalidVinAlert = true
+                        }
+                    }
+                },
+                onCancel: { showingScanSearchScanner = false }
+            )
+            .ignoresSafeArea()
+        }
         .alert("要离开预调表吗？", isPresented: Binding(
             get: { model.pendingExternalURL != nil },
             set: { if !$0 { model.cancelOpenExternal() } }
@@ -1254,7 +1864,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
     }
 
     private var bottomToolbar: some View {
-        HStack {
+        HStack(spacing: 10) {
             Button { model.webView.goBack() } label: {
                 Image(systemName: "chevron.left")
             }
@@ -1273,6 +1883,8 @@ struct YuDiaoBiaoContentView: View, Equatable {
             ShareLink(item: documentURL) {
                 Image(systemName: "square.and.arrow.up")
             }
+            Button("扫码搜索") { showingScanSearchScanner = true }
+                .disabled(model.isScanSearching)
             Button("粘贴") { model.pasteCurrentPhrase() }
             Button("设置") { model.showSettings = true }
             Button("隐藏") { model.setBarsVisible(false) }
@@ -1281,7 +1893,8 @@ struct YuDiaoBiaoContentView: View, Equatable {
                 .foregroundColor(.secondary)
                 .onTapGesture { runDiagnose() }
         }
-        .padding(.horizontal, 12)
+        .font(.subheadline)
+        .padding(.horizontal, 10)
         .frame(height: 44)
         .background(.ultraThinMaterial)
         .overlay(Divider(), alignment: .top)
