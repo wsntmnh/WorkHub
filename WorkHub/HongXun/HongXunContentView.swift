@@ -408,18 +408,23 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
            trimmed.uppercased().allSatisfy({ "ABCDEFGHJKLMNPRSTUVWXYZ0123456789".contains($0) }) {
             trimmed = trimmed.uppercased()
         }
+        // 1.7.55：查库只算结果（记本次记录之前算，免得算进
+        // 之前数据），先派发填入+自动搜索/Enter/确认，再显示
+        // 查库卡片/记记录/复制——查库分支永不延迟或吞掉确认。
+        var lookupResult: ScanVinLookupResult?
         if scanLookupOnNextScan {
-            showScanLookupBannerIfFound(ScanVinLookup.lookup(
-            scannedValue: rawValue, currentSource: "鸿讯物流",
-            currentRecords: scanRecords.map {
-                (id: $0.id, vin: $0.vin, page: $0.page,
-                 method: $0.method, date: $0.date)
-            }))
+            lookupResult = ScanVinLookup.lookup(
+                scannedValue: rawValue, currentSource: "鸿讯物流",
+                currentRecords: scanRecords.map {
+                    (id: $0.id, vin: $0.vin, page: $0.page,
+                     method: $0.method, date: $0.date)
+                })
         }
         scanLookupOnNextScan = false
+        performFillScannedValue(trimmed)
+        if let lookupResult { showScanLookupBannerIfFound(lookupResult) }
         recordScan(vin: trimmed, last6: String(trimmed.suffix(6)), method: method)
         UIPasteboard.general.string = trimmed
-        performFillScannedValue(trimmed)
     }
 
     /// 扫码回填：真实编辑 insertText + uni 组件 detail 事件（与点框
@@ -472,6 +477,26 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // （入库确认+实际库位+确认入库同屏）禁止再填 VIN、
           // 禁止自动搜索/点确认，只让选库位+手动确认入库；
           // 弹窗外入库任务页原自动填+搜索不变。
+          // 1.7.55 真可见判定：祖先 opacity/display/visibility
+          // 与视口相交都查。uni-popup 预渲染在 DOM 里时子元素
+          // 自身尺寸/opacity 正常、父级透明或移出视口，旧判定
+          // 误报弹窗已开，填入后在发 Enter 前 return 'popup'
+          // 把自动确认吞掉；真弹窗三项都在视口内照常拦截。
+          function trulyVisible(el){
+            var r=el.getBoundingClientRect();
+            if (r.width<=0||r.height<=0) return false;
+            var view=el.ownerDocument.defaultView||window;
+            if (r.bottom<=0||r.right<=0||r.top>=(view.innerHeight||0)
+                ||r.left>=(view.innerWidth||0)) return false;
+            var cur=el;
+            for (var up=0; up<12 && cur; up++) {
+              var st=view.getComputedStyle(cur);
+              if (st.display==='none'||st.visibility==='hidden'
+                  ||st.opacity==='0') return false;
+              cur=cur.parentElement;
+            }
+            return true;
+          }
           function isInboundConfirmPopupOpen(){
             var hasTitle=false, hasLoc=false, hasBtn=false;
             for (var d=0; d<allDocs.length; d++) {
@@ -479,10 +504,7 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               for (var i=0;i<els.length;i++) {
                 var t=((els[i].innerText||els[i].textContent||'')+'').replace(/\\s+/g,'');
                 if (t!=='入库确认' && t!=='实际库位' && t!=='确认入库') continue;
-                var r=els[i].getBoundingClientRect();
-                if (r.width<=0||r.height<=0) continue;
-                var st=els[i].ownerDocument.defaultView.getComputedStyle(els[i]);
-                if (st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+                if (!trulyVisible(els[i])) continue;
                 if (t==='入库确认') hasTitle=true;
                 if (t==='实际库位') hasLoc=true;
                 if (t==='确认入库') hasBtn=true;
@@ -817,11 +839,15 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             var dt = normText(doc.title || '');
             if (dt.indexOf('入库任务') >= 0 || dt.indexOf('出库任务') >= 0) return true;
             var view = doc.defaultView || window;
-            var topLimit = (view.innerHeight || 0) * 0.18;
+            // 1.7.55：标题带数量/后缀（如「入库任务(3)」）旧
+            // 精确相等认不出、Enter 不发；顶部短文本含任务名
+            // 即认，范围放宽到顶部 30%。
+            var topLimit = (view.innerHeight || 0) * 0.30;
             var els = doc.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
             for (var i = 0; i < els.length; i++) {
               var t = normText(els[i].innerText || els[i].textContent || '');
-              if (t !== '入库任务' && t !== '出库任务') continue;
+              if (t.length > 16 || (t.indexOf('入库任务') < 0
+                  && t.indexOf('出库任务') < 0)) continue;
               var r = els[i].getBoundingClientRect();
               if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return true;
             }
@@ -856,11 +882,30 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             }
             return n === 1;
           }
+          function hasVisibleSubmitSave(){
+            for (var d = 0; d < allDocs.length; d++) {
+              var els = allDocs[d].querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
+              for (var i = 0; i < els.length; i++) {
+                if (els[i].disabled) continue;
+                var txt = normText(els[i].innerText || els[i].textContent || els[i].value || '');
+                if (txt !== '提交' && txt !== '保存') continue;
+                if (trulyVisible(els[i])) return true;
+              }
+            }
+            return false;
+          }
           function shouldDispatchEnter(){
             if (isSearchLikeBox()) return true;
             if (isTaskTitlePage()) return true;
-            return /^[A-HJ-NPR-Z0-9]{17}$/.test((v || '').toUpperCase())
-              && isOnlyUsableInput() && !hasVisibleActionButton();
+            if (!/^[A-HJ-NPR-Z0-9]{17}$/.test((v || '').toUpperCase())) return false;
+            if (isOnlyUsableInput() && !hasVisibleActionButton()) return true;
+            // 1.7.55：完整 VIN 填进 VIN 框、无搜索按钮（调用处
+            // 已确认）且页上无提交/保存时发 Enter 一次——入库
+            // 任务页标题认不出/另有筛选框/列表确认按钮时旧三条
+            // 全不中、填完停住。移车待检有保存、操作页有提交，
+            // 仍不发；入库确认弹窗守卫在调用前已拦截。
+            return isVinField(target) && !hasVisibleSubmitSave();
           }
           function dispatchEnterOnce(){
             // 填入后框已 blur：先以 inputmode=none 重新 focus
@@ -1141,16 +1186,30 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
           // 入库确认弹窗守卫（1.7.44，只改鸿讯）：弹窗可见时
           // 点按全部透传（选实际库位/手动确认入库/关闭），
           // 不开扫码、不左填 VIN、不自动搜索/确认。
+          // 1.7.55 同扫码回填 trulyVisible：预渲染/透明/移出
+          // 视口的入库确认弹窗不算已开，不误吞填入与 Enter；
+          // 真弹窗（视口内+祖先全可见）照常全透传。
+          function trulyVisibleTap(el){
+            var r=el.getBoundingClientRect();
+            if (r.width<=0||r.height<=0) return false;
+            if (r.bottom<=0||r.right<=0||r.top>=(window.innerHeight||0)
+                ||r.left>=(window.innerWidth||0)) return false;
+            var cur=el;
+            for (var up=0; up<12 && cur; up++) {
+              var st=window.getComputedStyle(cur);
+              if (st.display==='none'||st.visibility==='hidden'
+                  ||st.opacity==='0') return false;
+              cur=cur.parentElement;
+            }
+            return true;
+          }
           function isInboundConfirmPopupOpenTap(){
             var hasTitle=false, hasLoc=false, hasBtn=false;
             var els=document.querySelectorAll('div, span, p, button, a, uni-button, label');
             for (var i=0;i<els.length;i++) {
               var t=((els[i].innerText||els[i].textContent||'')+'').replace(/\\s+/g,'');
               if (t!=='入库确认' && t!=='实际库位' && t!=='确认入库') continue;
-              var r=els[i].getBoundingClientRect();
-              if (r.width<=0||r.height<=0) continue;
-              var st=window.getComputedStyle(els[i]);
-              if (st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+              if (!trulyVisibleTap(els[i])) continue;
               if (t==='入库确认') hasTitle=true;
               if (t==='实际库位') hasLoc=true;
               if (t==='确认入库') hasBtn=true;
@@ -1681,11 +1740,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
             function isTaskTitlePageTap(){
               var dt = normTextTap(document.title || '');
               if (dt.indexOf('入库任务') >= 0 || dt.indexOf('出库任务') >= 0) return true;
-              var topLimit = (window.innerHeight || 0) * 0.18;
+              var topLimit = (window.innerHeight || 0) * 0.30;
               var els = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
               for (var i = 0; i < els.length; i++) {
                 var t = normTextTap(els[i].innerText || els[i].textContent || '');
-                if (t !== '入库任务' && t !== '出库任务') continue;
+                if (t.length > 16 || (t.indexOf('入库任务') < 0
+                    && t.indexOf('出库任务') < 0)) continue;
                 var r = els[i].getBoundingClientRect();
                 if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return true;
               }
@@ -1728,11 +1788,25 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
               }
               return n === 1;
             }
+            function hasVisibleSubmitSaveTap(){
+              var els = document.querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span, uni-button');
+              for (var i = 0; i < els.length; i++) {
+                if (els[i].disabled) continue;
+                var txt = normTextTap(els[i].innerText || els[i].textContent || els[i].value || '');
+                if (txt !== '提交' && txt !== '保存') continue;
+                if (trulyVisibleTap(els[i])) return true;
+              }
+              return false;
+            }
             function shouldDispatchEnterTap(){
               if (isSearchLikeBoxTap()) return true;
               if (isTaskTitlePageTap()) return true;
-              return /^[A-HJ-NPR-Z0-9]{17}$/.test((v || '').toUpperCase())
-                && isOnlyUsableInputTap() && !hasVisibleActionButtonTap();
+              if (!/^[A-HJ-NPR-Z0-9]{17}$/.test((v || '').toUpperCase())) return false;
+              if (isOnlyUsableInputTap() && !hasVisibleActionButtonTap()) return true;
+              // 1.7.55 同扫码回填：完整 VIN 进 VIN 框、无提交/
+              // 保存才发 Enter；移车待检（保存）/操作页（提交）不发。
+              return isVinInput(inp) && !hasVisibleSubmitSaveTap();
             }
             function dispatchEnterOnceTap(){
               // 先 inputmode=none 重新 focus（不弹键盘，程序聚焦
@@ -1810,10 +1884,14 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                   best = el; bestScore = score; bestArea = area;
                 }
               }
-              window.__vwmsLastSearchAt = Date.now();
-              window.__vwmsLastSearchVin = v;
-              window.__vwmsLastSearchEl = inp;
+              // 1.7.55：去重只在真点了搜索/真发了 Enter 时登记。
+              // 旧逻辑无条件登记：左点填入没发 Enter 时也占住
+              // 同框同 VIN 2.5 秒去重，紧接着扫码填同一辆的
+              // 自动 Enter 被去重吞掉。
               if (best) {
+                window.__vwmsLastSearchAt = Date.now();
+                window.__vwmsLastSearchVin = v;
+                window.__vwmsLastSearchEl = inp;
                 var br = best.getBoundingClientRect();
                 try {
                   best.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true,
@@ -1823,7 +1901,12 @@ final class HongXunWebViewModel: NSObject, ObservableObject {
                 pollNewConfirm();
                 return;
               }
-              if (shouldDispatchEnterTap()) dispatchEnterOnceTap();
+              if (shouldDispatchEnterTap()) {
+                window.__vwmsLastSearchAt = Date.now();
+                window.__vwmsLastSearchVin = v;
+                window.__vwmsLastSearchEl = inp;
+                dispatchEnterOnceTap();
+              }
               pollNewConfirm();
             }, 150);
           }
@@ -3597,6 +3680,9 @@ struct HongXunContentView: View, Equatable {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 56)
+                // 1.7.55：查库卡片纯显示、不挡点按（8 秒自动
+                // 消失），不盖住入库确认弹窗的实际库位/确认入库。
+                .allowsHitTesting(false)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
