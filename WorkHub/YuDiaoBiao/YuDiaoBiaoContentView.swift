@@ -539,8 +539,10 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
 
     // MARK: - 扫码搜索（1.7.55 手机版内查找）
     /// 1.7.54 扫码后自动切电脑版只搜 A 列；1.7.55 按要求改回
-    /// 手机版内搜索：扫码不打开电脑版（不切桌面 UA、不因查找
-    /// 重载）；若当前手动停在电脑版，先切回手机版再找。手机版
+    /// 手机版内搜索，顺序：点扫码搜索→先自动打开 A 列筛选排序
+    /// 面板→再出扫描界面扫 VIN→回面板搜索框自动填 VIN 搜索
+    /// 筛选。扫码不打开电脑版（不切桌面 UA、不因查找重载）；
+    /// 若当前手动停在电脑版，先切回手机版再开面板。手机版
     /// 是 canvas 渲染、没有查找框/名称框，所以在页面内本地搜：
     /// 只搜 A 列（车架号列），不全表乱搜：完整 VIN 优先，没有
     /// 再按后 6 位在 A 列找；命中在手机版内定位 A 列对应行
@@ -563,6 +565,63 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     private var scanSearchToken = 0
     /// 当前在电脑版时切回手机版后，等页面加载完再继续查找的回调。
     private var pendingScanReady: (() -> Void)?
+
+
+    /// 点「扫码搜索」第一步：先在手机版内自动打开 A 列筛选排序
+    /// 面板（已开着就不重复点，免得点关），开好/试完再回调出
+    /// 扫描界面。面板没打开也不挡扫码：扫完还会再试打开，
+    /// 再不行走本地搜 A 列 + 整行兜底。
+    func prepareScanSearch(_ completion: @escaping () -> Void) {
+        scanSearchToken += 1
+        let token = scanSearchToken
+        isScanSearching = true
+        scanSearchToast = nil
+        scanSearchProgress = "正在打开A列筛选排序…"
+        func done() {
+            guard token == scanSearchToken else { return }
+            isScanSearching = false
+            completion()
+        }
+        func after(_ delay: Double, _ work: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard token == self.scanSearchToken else { return }
+                work()
+            }
+        }
+        func openAttempts(_ attempt: Int) {
+            runScanSearchStage("panelcheck", vin: "") { r in
+                if r["panel"] as? Bool == true || attempt > 4 {
+                    done()
+                    return
+                }
+                self.runScanSearchStage("openfilter", vin: String(attempt)) { _ in
+                    after(0.7) { openAttempts(attempt + 1) }
+                }
+            }
+        }
+        if !useDesktopUA {
+            openAttempts(1)
+        } else {
+            // 不打开电脑版：在电脑版时先切回手机版再开面板。
+            scanSearchProgress = "切回手机版，打开筛选排序…"
+            useDesktopUA = false
+            webView.customUserAgent = nil
+            pendingScanReady = { [weak self] in
+                guard let self, token == self.scanSearchToken else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard token == self.scanSearchToken else { return }
+                    openAttempts(1)
+                }
+            }
+            reload()
+            after(25) {
+                if self.pendingScanReady != nil {
+                    self.pendingScanReady = nil
+                    openAttempts(1)
+                }
+            }
+        }
+    }
 
     func searchScannedVin(_ vin: String) {
         scanSearchToken += 1
@@ -738,35 +797,68 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                 }
             }
         }
-        // 入口：不打开电脑版。已在手机版就直接在当前页找（不切
-        // UA、不重载）；手动停在电脑版时切回手机版（UA 切回默认
-        // + 重载，登录态在 Cookie 里不掉），加载完再找。
-        if !useDesktopUA {
-            scanSearchProgress = "手机版内查找A列中…"
-            waitReady(0)
-        } else {
-            switchedToMobile = true
-            scanSearchProgress = "切回手机版，加载后查找…"
-            useDesktopUA = false
-            webView.customUserAgent = nil
-            pendingScanReady = { [weak self] in
-                guard let self, token == self.scanSearchToken else { return }
-                // didFinish 后再等表格画出来，靠 waitReady 轮询。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    guard token == self.scanSearchToken else { return }
-                    waitReady(0)
+        // 兜底入口（筛选面板走不通时）：不打开电脑版。已在手机版
+        // 直接在当前页本地搜 A 列；手动停在电脑版时切回手机版。
+        func startLocalSearch() {
+            if !useDesktopUA {
+                scanSearchProgress = "手机版内查找A列中…"
+                waitReady(0)
+            } else {
+                switchedToMobile = true
+                scanSearchProgress = "切回手机版，加载后查找…"
+                useDesktopUA = false
+                webView.customUserAgent = nil
+                pendingScanReady = { [weak self] in
+                    guard let self, token == self.scanSearchToken else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        guard token == self.scanSearchToken else { return }
+                        waitReady(0)
+                    }
                 }
-            }
-            reload()
-            // 加载完成回调没来（被拦/失败）也不能一直等：25 秒兜底。
-            after(25) {
-                if self.pendingScanReady != nil {
-                    self.pendingScanReady = nil
-                    lines.append("手机版加载等待超时，直接查找")
-                    waitReady(0)
+                reload()
+                after(25) {
+                    if self.pendingScanReady != nil {
+                        self.pendingScanReady = nil
+                        lines.append("手机版加载等待超时，直接查找")
+                        waitReady(0)
+                    }
                 }
             }
         }
+        // 第一步：回 A 列筛选排序面板，搜索框自动填 VIN 触发搜索，
+        // 选中匹配值并点确定筛选。面板不在（扫码时被关等）就再
+        // 试打开；面板路走不通才走本地搜 A 列 + 整行兜底。
+        func tryFilterSearch(_ reopenAttempt: Int) {
+            scanSearchProgress = "正在填入筛选搜索框…"
+            self.runScanSearchStage("filtersearch", vin: vin) { r in
+                if r["filled"] as? Bool == true {
+                    after(0.9) {
+                        self.runScanSearchStage("filterpick", vin: vin) { p in
+                            if p["picked"] as? Bool == true {
+                                after(0.5) {
+                                    self.runScanSearchStage("filterconfirm", vin: vin) { c in
+                                        finish(toast: c["confirmed"] as? Bool == true
+                                            ? "找到：已在A列筛选出这辆车"
+                                            : "找到：已选中这辆车，点确定筛选")
+                                    }
+                                }
+                            } else {
+                                finish(toast: "找到：已填入筛选搜索框，请看面板结果")
+                            }
+                        }
+                    }
+                } else if reopenAttempt <= 4 {
+                    scanSearchProgress = "正在打开A列筛选排序…"
+                    self.runScanSearchStage("openfilter", vin: String(reopenAttempt)) { _ in
+                        after(0.7) { tryFilterSearch(reopenAttempt + 1) }
+                    }
+                } else {
+                    lines.append("筛选面板没打开或没找到搜索框，改本地搜A列")
+                    startLocalSearch()
+                }
+            }
+        }
+        tryFilterSearch(1)
     }
 
     /// 跑一个查找阶段的 JS，返回解析好的字典（失败返回空字典）。
@@ -796,7 +888,8 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
 
     /// 扫码搜索注入脚本：一个脚本按 stage 分路跑，统一回 JSON 字符串。
     /// 主文档 + 同源 iframe 都查；跨域 iframe 跳过。
-    /// stage: ready / model / gotocell / exportstart / exportpoll。
+    /// stage: panelcheck / openfilter / filtersearch / filterpick /
+    /// filterconfirm / ready / model / gotocell / exportstart / exportpoll。
     /// model 与 export 都只搜 A 列。
     private static let scanSearchScript = """
     (function () {
@@ -864,7 +957,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         var m = meta(el);
         return /账号|密码|验证码|account|password|captcha|公式|formula|替换为|replace with/.test(m);
       }
-      function fillInput(win, el, text) {
+      function fillInput(win, el, text, skipEnter) {
         try { el.focus({preventScroll: false}); } catch (e) { try { el.focus(); } catch (e2) {} }
         var tag = (el.tagName || '').toUpperCase();
         if (tag === 'INPUT' || tag === 'TEXTAREA') {
@@ -888,6 +981,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
           } catch (e) {}
           try { win.document.execCommand('insertText', false, text); } catch (e) {}
         }
+        if (skipEnter) return;
         ['keydown', 'keypress', 'keyup'].forEach(function (t) {
           try {
             var ev = new win.KeyboardEvent(t,
@@ -1125,7 +1219,239 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
         return {located: false, via: '', verified: false};
       }
+
+      // A 列筛选排序面板（手机版）：面板是 DOM（canvas 之上），
+      // 含「筛选排序/筛选」字样 + 搜索输入框。先认面板、再找
+      // 搜索框；打开面板依次试 DOM 筛选按钮、canvas 点 A 列
+      // 表头筛选图标、点 A1 后点工具栏「筛选」。
+      function panelInfo() {
+        var hasPanelText = false, searchBox = null, searchWin = null;
+        docs().forEach(function (win) {
+          try {
+            var els = win.document.querySelectorAll('div, span, p, h1, h2, h3, button');
+            for (var i = 0; i < els.length && i < 6000; i++) {
+              if (!visible(els[i])) continue;
+              var t = (els[i].innerText || els[i].textContent || '').trim();
+              if (t.length <= 12 && (t.indexOf('筛选排序') !== -1 || t === '筛选'
+                  || t.indexOf('按值筛选') !== -1)) hasPanelText = true;
+            }
+            inputsOf(win).forEach(function (el) {
+              if (!visible(el) || isBadInput(el)) return;
+              var m = meta(el);
+              var ph = (el.getAttribute && el.getAttribute('placeholder')) || '';
+              if (/搜索|search/.test(m) || /搜索|search/i.test(ph)) {
+                if (!searchBox) { searchBox = el; searchWin = win; }
+              }
+            });
+          } catch (e) {}
+        });
+        return {panel: hasPanelText && !!searchBox, hasPanelText: hasPanelText,
+                searchBox: searchBox, searchWin: searchWin};
+      }
+      function tapAt(win, el, x, y) {
+        try {
+          if (typeof win.Touch === 'function') {
+            var mk = function () {
+              return new win.Touch({identifier: 9, target: el,
+                clientX: x, clientY: y, pageX: x, pageY: y});
+            };
+            var t1 = mk();
+            el.dispatchEvent(new win.TouchEvent('touchstart',
+              {touches: [t1], targetTouches: [t1], changedTouches: [t1],
+               bubbles: true, cancelable: true}));
+            var t2 = mk();
+            el.dispatchEvent(new win.TouchEvent('touchend',
+              {touches: [], targetTouches: [], changedTouches: [t2],
+               bubbles: true, cancelable: true}));
+          }
+        } catch (e) {}
+        ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (type) {
+          try {
+            el.dispatchEvent(new win.MouseEvent(type,
+              {clientX: x, clientY: y, bubbles: true, cancelable: true}));
+          } catch (e) {}
+        });
+      }
+      function largestCanvas() {
+        var best = null, bestPx = 0;
+        docs().forEach(function (win) {
+          try {
+            var cvs = win.document.querySelectorAll('canvas');
+            for (var i = 0; i < cvs.length; i++) {
+              var rc = cvs[i].getBoundingClientRect();
+              if (rc.width * rc.height > bestPx && rc.width > 80 && rc.height > 80) {
+                bestPx = rc.width * rc.height;
+                best = {el: cvs[i], win: win, rect: rc};
+              }
+            }
+          } catch (e) {}
+        });
+        return best;
+      }
+      function clickDomFilterButton() {
+        var best = null, bestScore = -1;
+        docs().forEach(function (win) {
+          try {
+            var els = win.document.querySelectorAll('button, div, span, i, a');
+            for (var i = 0; i < els.length && i < 8000; i++) {
+              var el = els[i];
+              if (!visible(el)) continue;
+              var t = (el.innerText || el.textContent || '').trim();
+              var m = meta(el);
+              var score = -1;
+              if (t === '筛选' || t === '筛选排序') score = 8;
+              else if (/filter/.test(m) && t.length <= 8) score = 6;
+              else if (t.length <= 6 && t.indexOf('筛选') !== -1) score = 5;
+              if (score < 0) continue;
+              var rc = el.getBoundingClientRect();
+              if (rc.width > 220 || rc.height > 90) continue;
+              score += Math.max(0, 3 - (rc.width * rc.height) / 8000);
+              if (score > bestScore) { bestScore = score; best = el; }
+            }
+          } catch (e) {}
+        });
+        if (best) { try { best.click(); return true; } catch (e) { return false; } }
+        return false;
+      }
+      function tapACell(rightEdge) {
+        var best = largestCanvas();
+        if (!best) return false;
+        var x = null, y = null;
+        try {
+          var app = spreadsheetApp();
+          var area = app && app.view && app.view.canvas && app.view.canvas.areaData;
+          if (area && area.getAreaLeftByCol && area.getAreaTopByRow) {
+            var sl = 0, st = 0;
+            if (typeof area.scrollLeft === 'number') sl = area.scrollLeft;
+            if (typeof area.scrollTop === 'number') st = area.scrollTop;
+            var left = area.getAreaLeftByCol(0) - sl;
+            var right = area.getAreaLeftByCol(1) - sl;
+            var top = area.getAreaTopByRow(0) - st;
+            var bottom = area.getAreaTopByRow(1) - st;
+            if (right > left && bottom > top && right > 0 && bottom > 0
+                && left < best.rect.width && top < best.rect.height) {
+              x = best.rect.left + (rightEdge ? right - 14 : (left + right) / 2);
+              y = best.rect.top + (top + bottom) / 2;
+            }
+          }
+        } catch (e) {}
+        if (x == null) {
+          // 兜底估位：A 列在左、表头行在上部。
+          x = best.rect.left + Math.min(rightEdge ? 118 : 82, best.rect.width * 0.3);
+          y = best.rect.top + 58;
+        }
+        tapAt(best.win, best.el, x, y);
+        return true;
+      }
+      function rowChecked(el) {
+        try {
+          var boxes = el.querySelectorAll
+            ? el.querySelectorAll('input[type="checkbox"], [role="checkbox"]') : [];
+          for (var i = 0; i < boxes.length; i++) {
+            if (boxes[i].checked) return true;
+            if (boxes[i].getAttribute
+                && boxes[i].getAttribute('aria-checked') === 'true') return true;
+          }
+          var cls = (el.className || '').toString();
+          if (/checked|selected|active/.test(cls)) return true;
+          var inner = el.querySelectorAll ? el.querySelectorAll('*') : [];
+          for (var j = 0; j < inner.length && j < 12; j++) {
+            var c2 = (inner[j].className || '').toString();
+            if (/checkbox.*(checked|selected)|checked.*checkbox/.test(c2)) return true;
+          }
+        } catch (e) {}
+        return false;
+      }
       try {
+
+        if (STAGE === 'panelcheck') {
+          var pc = panelInfo();
+          return JSON.stringify({panel: pc.panel, hasPanelText: pc.hasPanelText,
+            canvas: counts().canvas});
+        }
+        if (STAGE === 'openfilter') {
+          // VIN 参数是尝试序号：1 DOM筛选按钮 2 点A表头右缘
+          // （筛选图标）3 点A1 4 再点DOM筛选（工具栏）。
+          var before = panelInfo();
+          if (before.panel) return JSON.stringify({panel: true, already: true});
+          var attempt = parseInt(VIN, 10) || 1;
+          var tried = false;
+          if (attempt === 1 || attempt === 4) tried = clickDomFilterButton();
+          else if (attempt === 2) tried = tapACell(true);
+          else if (attempt === 3) tried = tapACell(false);
+          return JSON.stringify({panel: false, tried: tried, attempt: attempt});
+        }
+        if (STAGE === 'filtersearch') {
+          var pi = panelInfo();
+          if (!pi.panel || !pi.searchBox) {
+            return JSON.stringify({filled: false, panel: pi.panel,
+              hasPanelText: pi.hasPanelText});
+          }
+          fillInput(pi.searchWin, pi.searchBox, VIN, true);
+          return JSON.stringify({filled: true, panel: pi.panel});
+        }
+        if (STAGE === 'filterpick') {
+          // 搜索后在值列表里选中扫到的 VIN：全选已勾时先取消
+          // 全选再勾目标行；没勾选标记时直接点目标行。
+          var needleFull = norm(VIN), needle6 = LAST6;
+          var matchRow = null, matchArea = 1e18, allRow = null, allArea = 1e18;
+          docs().forEach(function (win) {
+            try {
+              var els = win.document.querySelectorAll('div, li, span, label');
+              for (var i = 0; i < els.length && i < 8000; i++) {
+                var el = els[i];
+                if (!visible(el)) continue;
+                var t = (el.innerText || el.textContent || '').trim();
+                if (!t || t.length > 90) continue;
+                var rc = el.getBoundingClientRect();
+                var areaPx = rc.width * rc.height;
+                if (areaPx <= 0 || rc.height > 90) continue;
+                var nt = norm(t);
+                if ((nt.indexOf(needleFull) !== -1 || nt.indexOf(needle6) !== -1)
+                    && areaPx < matchArea) {
+                  matchArea = areaPx; matchRow = el;
+                }
+                if ((t === '全选' || t.indexOf('全选') === 0) && t.length <= 8
+                    && areaPx < allArea) {
+                  allArea = areaPx; allRow = el;
+                }
+              }
+            } catch (e) {}
+          });
+          if (!matchRow) return JSON.stringify({picked: false});
+          var wasChecked = rowChecked(matchRow);
+          if (allRow && rowChecked(allRow)) {
+            try { allRow.click(); } catch (e) {}
+            try { matchRow.click(); } catch (e) {}
+          } else if (!wasChecked) {
+            try { matchRow.click(); } catch (e) {}
+          }
+          return JSON.stringify({picked: true, wasChecked: wasChecked,
+            hadAll: !!allRow});
+        }
+        if (STAGE === 'filterconfirm') {
+          var btn = null, btnArea = 1e18;
+          docs().forEach(function (win) {
+            try {
+              var els = win.document.querySelectorAll('button, div, span, a');
+              for (var i = 0; i < els.length && i < 8000; i++) {
+                var el = els[i];
+                if (!visible(el)) continue;
+                var t = (el.innerText || el.textContent || '').trim();
+                if (['确定', '完成', '应用', '筛选'].indexOf(t) === -1) continue;
+                var rc = el.getBoundingClientRect();
+                var areaPx = rc.width * rc.height;
+                if (areaPx > 0 && rc.width < 260 && rc.height < 80
+                    && areaPx < btnArea) {
+                  btnArea = areaPx; btn = el;
+                }
+              }
+            } catch (e) {}
+          });
+          if (!btn) return JSON.stringify({confirmed: false});
+          try { btn.click(); } catch (e) {}
+          return JSON.stringify({confirmed: true});
+        }
         if (STAGE === 'ready') {
           var c1 = counts();
           var hasModel = !!spreadsheetApp();
@@ -2116,8 +2442,13 @@ struct YuDiaoBiaoContentView: View, Equatable {
     @StateObject private var model = YuDiaoBiaoWebViewModel()
     @State private var showDiagnose = false
     @State private var diagnoseText = ""
-    /// 扫码搜索（1.7.55）：扫 VIN 后在手机版内查找定位，不打开电脑版。
+    /// 扫码搜索（1.7.55）：先自动打开 A 列筛选排序面板，再出
+    /// 扫描界面，扫完回面板搜索框自动填 VIN 搜索；不打开电脑版。
     @State private var showingScanSearchScanner = false
+
+    private func startScanSearch() {
+        model.prepareScanSearch { showingScanSearchScanner = true }
+    }
     @State private var showInvalidVinAlert = false
 
     /// 点底栏版本号，跑一次页面诊断（iframe 几个、“APP内打开”
@@ -2164,7 +2495,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
                         Spacer()
                         HStack(spacing: 10) {
                             Spacer()
-                            Button("扫码搜索") { showingScanSearchScanner = true }
+                            Button("扫码搜索") { startScanSearch() }
                                 .font(.subheadline)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
@@ -2275,7 +2606,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
                     Button("再扫一辆") {
                         model.scanSearchResult = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            showingScanSearchScanner = true
+                            startScanSearch()
                         }
                     }
                     .buttonStyle(.bordered)
@@ -2290,7 +2621,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
         .alert("不是完整车架号", isPresented: $showInvalidVinAlert) {
             Button("再扫一次") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    showingScanSearchScanner = true
+                    startScanSearch()
                 }
             }
             Button("取消", role: .cancel) {}
@@ -2371,7 +2702,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
             ShareLink(item: documentURL) {
                 Image(systemName: "square.and.arrow.up")
             }
-            Button("扫码搜索") { showingScanSearchScanner = true }
+            Button("扫码搜索") { startScanSearch() }
                 .disabled(model.isScanSearching)
             Button("粘贴") { model.pasteCurrentPhrase() }
             Button("设置") { model.showSettings = true }
