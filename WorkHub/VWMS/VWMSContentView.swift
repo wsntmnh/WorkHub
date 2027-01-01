@@ -122,6 +122,9 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 正常扫码查库显示（1.7.52）：识别后查本地记录，有相同
     /// VIN 显示之前数据小卡片（非阻塞、8 秒自动消失、可关），
     /// 没有不显示。显示不拦截/不延迟填入确认流程。
+    /// 只有手动打开扫描（工具条/右侧扫码按钮）才查库比对；
+    /// 正常入库/下线等业务点框扫描不比对（Ws 修正）。
+    var scanLookupOnNextScan = false
     @Published var scanLookupBanner: ScanVinLookupResult?
     private var scanLookupBannerTask: Task<Void, Never>?
     func showScanLookupBannerIfFound(_ result: ScanVinLookupResult) {
@@ -482,12 +485,15 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                   let r = Range(m.range, in: upper) else { return "" }
             return String(upper[r])
         }()
-        showScanLookupBannerIfFound(ScanVinLookup.lookup(
+        if scanLookupOnNextScan {
+            showScanLookupBannerIfFound(ScanVinLookup.lookup(
             scannedValue: rawValue, currentSource: "上汽仓储",
             currentRecords: scanRecords.map {
                 (id: $0.id, vin: $0.vin, page: $0.page,
                  method: $0.method, date: $0.date)
             }))
+        }
+        scanLookupOnNextScan = false
         recordScan(vin: trimmed, last6: value, method: method)
         UIPasteboard.general.string = value
         offlineScanToken += 1
@@ -3685,6 +3691,7 @@ struct VWMSContentView: View, Equatable {
                 },
                 onCancel: {
                     showingScanner = false
+                    model.scanLookupOnNextScan = false
                     model.scanCancelled()
                 }
             )
@@ -3694,7 +3701,7 @@ struct VWMSContentView: View, Equatable {
             if (note.userInfo?["index"] as? Int) == 0 { startScan() }
         }
         .onAppear {
-            model.onRequestScan = { showingScanner = true }
+            model.onRequestScan = { model.scanLookupOnNextScan = false; showingScanner = true }
         }
         .sheet(isPresented: $showingAccount) {
             accountSheet
@@ -4029,6 +4036,7 @@ struct VWMSContentView: View, Equatable {
 
     private func startScan() {
         model.markFocusedInput()
+        model.scanLookupOnNextScan = true
         showingScanner = true
     }
 
