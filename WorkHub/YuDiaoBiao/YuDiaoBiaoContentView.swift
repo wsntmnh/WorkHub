@@ -848,7 +848,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                         }
                     }
                 } else if reopenAttempt <= 4 {
-                    scanSearchProgress = "正在打开A列筛选排序…"
+                    self.scanSearchProgress = "正在打开A列筛选排序…"
                     self.runScanSearchStage("openfilter", vin: String(reopenAttempt)) { _ in
                         after(0.7) { tryFilterSearch(reopenAttempt + 1) }
                     }
