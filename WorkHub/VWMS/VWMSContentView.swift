@@ -119,10 +119,30 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             "\(fmt.string(from: $0.date))\t\($0.vin)\t后6位:\($0.last6)\t\($0.page)\t\($0.method)"
         }.joined(separator: "\n")
     }
-    /// 重复扫码提醒（1.7.51）：扫到本地记录里已有的完整 VIN 时
-    /// 先弹之前数据，点继续才走原流程，点取消不填不确认。
-    @Published var duplicateVinPrompt: DuplicateVinPrompt?
-    private var pendingDuplicateScan: (value: String, method: String)?
+    /// 正常扫码查库显示（1.7.52）：识别后查本地记录，有相同
+    /// VIN 显示之前数据小卡片（非阻塞、8 秒自动消失、可关），
+    /// 没有不显示。显示不拦截/不延迟填入确认流程。
+    @Published var scanLookupBanner: ScanVinLookupResult?
+    private var scanLookupBannerTask: Task<Void, Never>?
+    func showScanLookupBannerIfFound(_ result: ScanVinLookupResult) {
+        scanLookupBannerTask?.cancel()
+        guard result.totalCount > 0 else {
+            scanLookupBanner = nil
+            return
+        }
+        scanLookupBanner = result
+        scanLookupBannerTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            if !Task.isCancelled {
+                await MainActor.run { self?.scanLookupBanner = nil }
+            }
+        }
+    }
+    func dismissScanLookupBanner() {
+        scanLookupBannerTask?.cancel()
+        scanLookupBannerTask = nil
+        scanLookupBanner = nil
+    }
     @Published var autoFillEnabled: Bool {
         didSet { UserDefaults.standard.set(autoFillEnabled, forKey: "vwms.autofill.enabled") }
     }
@@ -413,8 +433,8 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           return '';
         })()
         """
-        // 先同步记下（页面名随后补）：紧接着再扫同一辆时
-        // 重复对比能立刻查到本次，不等网页标题回读。
+        // 先同步记下（页面名随后补）：紧接着扫码查库也能
+        // 立刻查到本次，不等网页标题回读。
         let recordId = UUID()
         scanRecords.insert(
             ScanRecord(id: recordId, vin: vin, last6: last6,
@@ -442,51 +462,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 系统里只要车架号后 6 位：扫码结果取最后 6 位填入，
     /// 剪贴板和提示也都是这后 6 位；结果不足 6 位则原样填入。
     func fillScannedValue(_ rawValue: String, method: String = "条码") {
-        // 重复扫码拦截（1.7.51，只在扫码入口）：对比本机上汽+
-        // 鸿讯扫码记录，已有相同完整 VIN 先弹之前数据，暂停
-        // 填入/确认/记录/复制；继续才走下面原流程，取消全不做。
-        // 自动链内部再次填入不经过这里，不会重复弹。
-        if let prompt = DuplicateVinCheck.prompt(
-            forScannedValue: rawValue, currentSource: "上汽仓储",
-            currentRecords: scanRecords.map {
-                (id: $0.id, vin: $0.vin, page: $0.page,
-                 method: $0.method, date: $0.date)
-            }) {
-            pendingDuplicateScan = (rawValue, method)
-            duplicateVinPrompt = prompt
-            return
-        }
-        fillScannedValueAfterDuplicateCheck(rawValue, method: method)
-    }
-
-    /// 重复提醒点「继续」：走原扫码流程（填后 6 位/确认/进驳运）。
-    func continueDuplicateScan() {
-        guard let pending = pendingDuplicateScan else {
-            duplicateVinPrompt = nil
-            return
-        }
-        pendingDuplicateScan = nil
-        duplicateVinPrompt = nil
-        // 等弹窗收起再填入（与扫码页关闭后 0.35 秒填入一致），
-        // 填入/确认发生在用户看得见的原页面上。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.fillScannedValueAfterDuplicateCheck(
-                pending.value, method: pending.method)
-        }
-    }
-
-    /// 重复提醒点「取消」：不填、不确认、不记本次记录，返回
-    /// 原页面；清扫码前聚焦标记，免得下次扫码填回旧框。
-    func cancelDuplicateScan() {
-        pendingDuplicateScan = nil
-        duplicateVinPrompt = nil
-        webView.evaluateJavaScript(
-            "document.querySelectorAll('[data-vwms-target]').forEach(function(e){e.removeAttribute('data-vwms-target');});",
-            completionHandler: nil)
-    }
-
-    private func fillScannedValueAfterDuplicateCheck(
-        _ rawValue: String, method: String = "条码") {
+        // 1.7.52：撤销 1.7.51 扫码查重弹框拦截。正常扫码
+        // 识别后先查本地记录（必须在记本次记录之前查，免得
+        // 把本次算进去）：有相同 VIN 显示之前数据小卡片，
+        // 没有不显示；显示非阻塞，紧接着照常填后 6 位/确认/
+        // 进驳运，不拦截、不延迟。查库本身不新增记录，
+        // 正常流程该记的记录照常记（下面 recordScan）。
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = trimmed.count > 6 ? String(trimmed.suffix(6)) : trimmed
         // 完整 VIN 只用于弹窗/列表比对（填入仍后 6 位）：从扫描结果
@@ -501,6 +482,12 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
                   let r = Range(m.range, in: upper) else { return "" }
             return String(upper[r])
         }()
+        showScanLookupBannerIfFound(ScanVinLookup.lookup(
+            scannedValue: rawValue, currentSource: "上汽仓储",
+            currentRecords: scanRecords.map {
+                (id: $0.id, vin: $0.vin, page: $0.page,
+                 method: $0.method, date: $0.date)
+            }))
         recordScan(vin: trimmed, last6: value, method: method)
         UIPasteboard.general.string = value
         offlineScanToken += 1
@@ -3619,6 +3606,10 @@ struct VWMSContentView: View, Equatable {
     @State private var showingRecords = false
     @State private var confirmingClearRecords = false
     @State private var recordSearchText = ""
+    /// 扫码查库（1.7.52）：记录页内打开扫码，只查本地记录，
+    /// 不填入网页、不记新记录、不触发自动确认。
+    @State private var showingLookupScanner = false
+    @State private var lookupResult: ScanVinLookupResult?
     /// 检测提示开关在主页设置里，读同一键实时生效（模块常驻不重建）。
     @AppStorage("vwms.diag.enabled") private var diagEnabled = false
 
@@ -3671,6 +3662,17 @@ struct VWMSContentView: View, Equatable {
                     .allowsHitTesting(false)
             }
         }
+        .overlay(alignment: .bottom) {
+            if let banner = model.scanLookupBanner {
+                ScanVinLookupBannerView(result: banner) {
+                    model.dismissScanLookupBanner()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 56)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: model.scanLookupBanner?.id)
         .animation(.easeInOut(duration: 0.2), value: model.toast)
         .fullScreenCover(isPresented: $showingScanner) {
             ScannerView(
@@ -3702,12 +3704,6 @@ struct VWMSContentView: View, Equatable {
         }
         .sheet(isPresented: $showingRecords) {
             recordsSheet
-        }
-        .sheet(item: $model.duplicateVinPrompt) { prompt in
-            DuplicateVinPromptView(
-                prompt: prompt,
-                onContinue: { model.continueDuplicateScan() },
-                onCancel: { model.cancelDuplicateScan() })
         }
         .alert("打开外部链接？",
                isPresented: Binding(
@@ -3792,6 +3788,22 @@ struct VWMSContentView: View, Equatable {
     private var recordsSheet: some View {
         NavigationStack {
             List {
+                Section {
+                    Button {
+                        showingLookupScanner = true
+                    } label: {
+                        HStack {
+                            Label("扫码查库", systemImage: "barcode.viewfinder")
+                                .font(.body.weight(.semibold))
+                            Spacer()
+                            Text("只查不填")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: {
+                    Text("扫车架号只查本机上汽+鸿讯扫码记录：有记录显示之前数据，没有显示无记录。不填入网页、不记新记录。")
+                }
                 if model.scanRecords.isEmpty {
                     Text("还没有扫码记录。扫码成功后自动保存在本机。")
                         .foregroundStyle(.secondary)
@@ -3853,6 +3865,36 @@ struct VWMSContentView: View, Equatable {
             }
         }
         .presentationDetents([.medium, .large])
+        // 扫码查库：同现有 VIN-only 扫码页；扫到只查本地记录
+        // 显示结果，不调用填入/记录/自动确认任何一环。
+        .fullScreenCover(isPresented: $showingLookupScanner) {
+            ScannerView(
+                onScan: { value, _ in
+                    showingLookupScanner = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        lookupResult = ScanVinLookup.lookup(
+                            scannedValue: value, currentSource: "上汽仓储",
+                            currentRecords: model.scanRecords.map {
+                                (id: $0.id, vin: $0.vin, page: $0.page,
+                                 method: $0.method, date: $0.date)
+                            })
+                    }
+                },
+                onCancel: { showingLookupScanner = false }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(item: $lookupResult) { result in
+            ScanVinLookupResultView(
+                result: result,
+                onRescan: {
+                    lookupResult = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showingLookupScanner = true
+                    }
+                },
+                onClose: { lookupResult = nil })
+        }
     }
 
     private var accountSheet: some View {
