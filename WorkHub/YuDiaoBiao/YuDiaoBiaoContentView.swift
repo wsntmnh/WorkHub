@@ -537,29 +537,45 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 扫码搜索（1.7.53）
-    /// 扫 VIN 后在腾讯文档表格内查找定位的结果提示（非阻塞小卡片，
-    /// 几秒自动消失）；全部路线失败时弹诊断供截图。
+    // MARK: - 扫码搜索（1.7.54）
+    /// 1.7.53 真机诊断：手机版腾讯表格 canvas 渲染，DOM 命中 0、
+    /// 合成 Ctrl+F/Cmd+F 查找框没出现、页面没查找按钮、名称框
+    /// 找不到——手机版根本没有可用的查找入口。1.7.54 换方案：
+    /// 扫码后先自动切电脑版（复用底栏电脑版的桌面 UA，定位后
+    /// 保持电脑版，用户可点底栏切回手机版），再依次试：
+    /// 只搜 A 列（车架号列），不全表乱搜：完整 VIN 优先，
+    /// 没有再按后 6 位在 A 列找；命中定位 A 列对应行并弹
+    /// 整行信息（库位等）。
+    /// ①页面内部表格模型 SpreadsheetApp.workbook 直接读
+    ///   A 列单元格，命中尝试内部选中 / 名称框填 A 行号定位；
+    /// ②兜底：走腾讯官方导出接口拿 xlsx，在页面内解压解析、
+    ///   本地只搜 A 列，命中弹整行信息，不改表。
+    /// 不用腾讯查找框/DOM 全文查找：那是全表搜、不限列，
+    /// 且手机版真机已证查找框打不开。
+    /// 只查找定位，不改表格内容：填的只认查找框/定位框，
+    /// 认不准就不填，绝不往单元格编辑框里填。
     @Published var scanSearchToast: String?
     @Published var scanSearchDiagnose: String?
+    /// 命中时弹的整行信息（工作表名 + 第几行 + 各列值）。
+    @Published var scanSearchResult: String?
     @Published var isScanSearching = false
+    @Published var scanSearchProgress = "正在表中查找…"
     private var scanSearchToken = 0
+    /// 自动切电脑版后等页面加载完再继续查找的回调。
+    private var pendingScanReady: (() -> Void)?
 
-    /// 多路兜底查找：腾讯表格多半 canvas 渲染、DOM 里没有单元格文本，
-    /// 所以依次试 ①DOM 文本查找滚动高亮 ②合成 Ctrl+F / Cmd+F 打开
-    /// 腾讯查找框填 VIN 回车 ③点页面「查找」入口再填 ④名称框/定位输入。
-    /// 全部失败弹诊断（canvas 数 / DOM 命中 / 查找框是否出现等）。
-    /// 只查找定位，不改表格内容：填的只认查找框/定位框，绝不往
-    /// 单元格编辑框里填（认不准就不填）。
     func searchScannedVin(_ vin: String) {
         scanSearchToken += 1
         let token = scanSearchToken
         isScanSearching = true
         scanSearchToast = nil
+        scanSearchResult = nil
+        scanSearchProgress = "正在表中查找…"
         var lines: [String] = []
-        var findBoxAppeared = false
-        var domHits = 0
         var canvasCount = 0
+        var modelNote = "未试"
+        var exportNote = "未试"
+        var switchedToDesktop = false
 
         func finish(toast: String) {
             guard token == scanSearchToken else { return }
@@ -572,17 +588,27 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                 self.scanSearchToast = nil
             }
         }
+        func showResult(_ body: String) {
+            guard token == scanSearchToken else { return }
+            isScanSearching = false
+            scanSearchResult = body
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
         func failAll() {
             guard token == scanSearchToken else { return }
             isScanSearching = false
             // 兜底：把扫到的车架号复制好，用户可手动打开查找框粘贴。
             UIPasteboard.general.string = vin
-            lines.append("canvas 数：\(canvasCount)，DOM 命中：\(domHits) 处")
-            lines.append("查找框：\(findBoxAppeared ? "出现过但没确认到结果" : "没出现")")
-            lines.append("模式：\(useDesktopUA ? "电脑版" : "手机版")（电脑版查找框更容易打开，可点底栏切电脑版再试）")
-            lines.append("扫到的车架号已复制，可手动打开腾讯查找框粘贴查找。")
-            lines.append("请截图发我看诊断。")
-            scanSearchDiagnose = "扫码搜索没定位到。\n" + lines.joined(separator: "\n")
+            var out: [String] = []
+            out.append(switchedToDesktop
+                ? "已自动切电脑版查找（保持电脑版，底栏可切回手机版）"
+                : "电脑版查找")
+            out.append("A列查找：表格模型\(modelNote)")
+            out.append("导出核对：\(exportNote)")
+            out.append("canvas \(canvasCount) 个，只搜A列车架号列")
+            out.append(contentsOf: lines.suffix(2))
+            out.append("车架号已复制，可手动粘贴查找。请截图发我。")
+            scanSearchDiagnose = out.joined(separator: "\n")
         }
         func num(_ d: [String: Any], _ k: String) -> Int {
             (d[k] as? NSNumber)?.intValue ?? 0
@@ -593,89 +619,150 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                 work()
             }
         }
-        // 第④路：名称框/定位输入，填完看结果，确认不到就报诊断。
-        func tryNameBox() {
-            self.runScanSearchStage("namebox", vin: vin) { r in
-                if r["filled"] as? Bool == true {
-                    lines.append("④名称框/定位：已填入（\(r["desc"] as? String ?? "")），等确认")
-                    after(0.9) {
-                        self.runScanSearchStage("checkresult", vin: vin) { c in
-                            if c["verdict"] as? String == "found" {
-                                finish(toast: "找到：已定位（\(c["detail"] as? String ?? "定位框")）")
-                            } else {
-                                lines.append("④名称框/定位：填了但没确认到定位")
-                                failAll()
+        func hitsText(_ r: [String: Any], source: String) -> String {
+            let hits = r["hits"] as? [[String: Any]] ?? []
+            var parts: [String] = []
+            for (i, h) in hits.prefix(3).enumerated() {
+                let sheet = h["sheet"] as? String ?? ""
+                let row = num(h, "row") + 1
+                let ref = h["ref"] as? String ?? ""
+                let kind = (h["match"] as? String) == "last6" ? "（后6位匹配）" : ""
+                var head = "工作表「\(sheet)」第 \(row) 行"
+                if !ref.isEmpty { head += "（\(ref)）" }
+                head += kind
+                if hits.count > 1 { head = "第 \(i + 1) 处：" + head }
+                parts.append(head + "\n" + (h["rowText"] as? String ?? ""))
+            }
+            if hits.count > 3 { parts.append("共 \(hits.count) 处，只显示前 3 处。") }
+            parts.append("（\(source)，只查找不改表）")
+            return parts.joined(separator: "\n\n")
+        }
+
+        // 兜底：官方导出 xlsx 后在页面内解析、只搜A列。
+        func pollExport(_ attempt: Int) {
+            self.runScanSearchStage("exportpoll", vin: vin) { r in
+                if r["done"] as? Bool != true {
+                    if attempt < 45 {
+                        after(2.0) { pollExport(attempt + 1) }
+                    } else {
+                        exportNote = "超时没完成"
+                        failAll()
+                    }
+                    return
+                }
+                if let err = r["error"] as? String, !err.isEmpty {
+                    exportNote = "失败（\(err)）"
+                    failAll()
+                    return
+                }
+                let hits = r["hits"] as? [[String: Any]] ?? []
+                if !hits.isEmpty {
+                    let first = hits[0]
+                    let ref = first["ref"] as? String ?? ""
+                    let sheet = first["sheet"] as? String ?? ""
+                    let body = hitsText(r, source: "导出表格核对A列")
+                    if ref.isEmpty {
+                        showResult(body)
+                    } else {
+                        self.runScanSearchStage("gotocell", vin: ref + "|" + sheet) { g in
+                            let located = g["filled"] as? Bool == true
+                            after(0.6) {
+                                showResult(body + (located
+                                    ? "\n已尝试在表中定位到 \(ref)，关掉弹窗可看。"
+                                    : "\n表中定位没确认到，以上整行信息为准。"))
                             }
                         }
                     }
                 } else {
-                    lines.append("④名称框/定位：没找到可填的定位框")
-                    failAll()
+                    finish(toast: "未找到：A列里没有这辆车（导出整表已核对）")
                 }
             }
         }
-        // 查找框填完后看结果：明确找到/明确未找到都直接提示，
-        // 确认不到才走下一路。
-        func checkAfterFill(route: String, next: @escaping () -> Void) {
-            after(0.9) {
-                self.runScanSearchStage("checkresult", vin: vin) { c in
-                    let verdict = c["verdict"] as? String ?? "unknown"
-                    let detail = c["detail"] as? String ?? ""
-                    if verdict == "found" {
-                        finish(toast: "找到：已定位（\(detail.isEmpty ? route : detail)）")
-                    } else if verdict == "notfound" {
-                        finish(toast: "未找到：当前表格里没有这辆车（\(detail.isEmpty ? route : detail)）")
-                    } else {
-                        lines.append("\(route)：查找框填了，结果没确认到（\(detail)）")
-                        next()
-                    }
-                }
+        func tryExport() {
+            self.scanSearchProgress = "导出表格核对A列中…"
+            self.runScanSearchStage("exportstart", vin: vin) { _ in
+                after(1.5) { pollExport(0) }
             }
         }
-        func tryFillFindBox(route: String, next: @escaping () -> Void) {
-            self.runScanSearchStage("fillfind", vin: vin) { r in
-                if r["filled"] as? Bool == true {
-                    findBoxAppeared = true
-                    checkAfterFill(route: route, next: next)
+        // 第①路：页面内部表格模型直接读单元格。
+        func tryModel() {
+            self.scanSearchProgress = "读表格A列查找中…"
+            self.runScanSearchStage("model", vin: vin) { r in
+                canvasCount = num(r, "canvas")
+                let hits = r["hits"] as? [[String: Any]] ?? []
+                if r["available"] as? Bool == true {
+                    modelNote = hits.isEmpty
+                        ? "有（\(num(r, "sheets")) 个工作表）但没命中"
+                        : "命中 \(hits.count) 处"
                 } else {
-                    lines.append("\(route)：查找框没出现（候选输入框 \(num(r, "candidates")) 个）")
-                    next()
+                    modelNote = "页面里没有（\(r["probe"] as? String ?? "无 SpreadsheetApp")）"
                 }
-            }
-        }
-        // 第③路：点页面里的「查找/搜索」入口，再填出现的查找框。
-        func tryClickMenu() {
-            self.runScanSearchStage("clickmenu", vin: vin) { r in
-                if r["clicked"] as? Bool == true {
-                    after(0.7) { tryFillFindBox(route: "③点查找入口", next: tryNameBox) }
+                if hits.isEmpty {
+                    // 模型没命中/没有模型：导出整表只查A列再核对。
+                    tryExport()
+                    return
+                }
+                // 命中先尝试定位：切到该工作表 + 名称框填单元格号，
+                // 再弹整行信息；定位成没成都不影响看整行。
+                let first = hits[0]
+                let ref = first["ref"] as? String ?? ""
+                let sheet = first["sheet"] as? String ?? ""
+                let body = hitsText(r, source: "表格数据查找")
+                if ref.isEmpty {
+                    showResult(body)
                 } else {
-                    lines.append("③点查找入口：页面里没找到查找按钮")
-                    tryNameBox()
-                }
-            }
-        }
-        // 第②路：合成 Ctrl+F，查找框没出现再试 Cmd+F。
-        func tryFindShortcut() {
-            self.runScanSearchStage("ctrlf", vin: vin) { _ in
-                after(0.7) {
-                    tryFillFindBox(route: "②Ctrl+F 查找框") {
-                        self.runScanSearchStage("metaf", vin: vin) { _ in
-                            after(0.7) { tryFillFindBox(route: "②Cmd+F 查找框", next: tryClickMenu) }
+                    self.runScanSearchStage("gotocell", vin: ref + "|" + sheet) { g in
+                        let located = g["filled"] as? Bool == true
+                            || first["located"] as? Bool == true
+                        after(0.6) {
+                            showResult(body + (located
+                                ? "\n已尝试在表中定位到 \(ref)，关掉弹窗可看。"
+                                : "\n表中定位没确认到，以上整行信息为准。"))
                         }
                     }
                 }
             }
         }
-        // 第①路：DOM 文本查找（完整 VIN，找不到再试后 6 位）。
-        self.runScanSearchStage("dom", vin: vin) { r in
-            canvasCount = num(r, "canvas")
-            domHits = num(r, "found")
-            if domHits > 0 {
-                let kind = (r["match"] as? String) == "last6" ? "后6位" : "完整车架号"
-                finish(toast: "找到：表中 \(domHits) 处（\(kind)），已滚动定位高亮")
-            } else {
-                lines.append("①DOM 文本：没命中（canvas \(canvasCount) 个，输入框 \(num(r, "inputs")) 个，iframe \(num(r, "iframes")) 个）")
-                tryFindShortcut()
+        // 等电脑版页面就绪（有 canvas 或表格模型）再开始找；
+        // 最多等约 15 秒，超时也照常试各路。
+        func waitReady(_ attempt: Int) {
+            self.runScanSearchStage("ready", vin: vin) { r in
+                let ready = r["ready"] as? Bool == true
+                if ready || attempt >= 15 {
+                    if r["login"] as? Bool == true {
+                        lines.append("页面像在登录页，可能还没登录")
+                    }
+                    tryModel()
+                } else {
+                    after(1.0) { waitReady(attempt + 1) }
+                }
+            }
+        }
+        // 入口：手机版先自动切电脑版（桌面 UA + 重载，登录态在
+        // Cookie 里不掉），加载完再找；定位后保持电脑版。
+        if useDesktopUA {
+            waitReady(0)
+        } else {
+            switchedToDesktop = true
+            scanSearchProgress = "已自动切电脑版，加载后查找…"
+            useDesktopUA = true
+            webView.customUserAgent = desktopUserAgent
+            pendingScanReady = { [weak self] in
+                guard let self, token == self.scanSearchToken else { return }
+                // didFinish 后再等表格画出来，靠 waitReady 轮询。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard token == self.scanSearchToken else { return }
+                    waitReady(0)
+                }
+            }
+            reload()
+            // 加载完成回调没来（被拦/失败）也不能一直等：25 秒兜底。
+            after(25) {
+                if self.pendingScanReady != nil {
+                    self.pendingScanReady = nil
+                    lines.append("电脑版加载等待超时，直接查找")
+                    waitReady(0)
+                }
             }
         }
     }
@@ -707,6 +794,8 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
 
     /// 扫码搜索注入脚本：一个脚本按 stage 分路跑，统一回 JSON 字符串。
     /// 主文档 + 同源 iframe 都查；跨域 iframe 跳过。
+    /// stage: ready / model / gotocell / exportstart / exportpoll。
+    /// model 与 export 都只搜 A 列。
     private static let scanSearchScript = """
     (function () {
       var VIN = __VIN_JSON__;
@@ -752,12 +841,6 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
           return s;
         } catch (e) { return '?'; }
       }
-      function sig(el) {
-        return (el.tagName || '') + '|' + (el.id || '') + '|'
-          + (el.className || '').toString().slice(0, 60) + '|'
-          + ((el.getAttribute && el.getAttribute('placeholder')) || '') + '|'
-          + ((el.getAttribute && el.getAttribute('aria-label')) || '');
-      }
       function inputsOf(win) {
         try {
           return Array.prototype.slice.call(
@@ -777,18 +860,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         if (['password', 'hidden', 'checkbox', 'radio', 'file', 'submit', 'button'].indexOf(type) !== -1) return true;
         if (el.disabled || el.readOnly) return true;
         var m = meta(el);
-        return /账号|密码|验证码|account|password|captcha|公式|formula/.test(m);
-      }
-      function highlight(el) {
-        try {
-          el.scrollIntoView({block: 'center', inline: 'center'});
-          var oldOutline = el.style.outline, oldBg = el.style.backgroundColor;
-          el.style.outline = '3px solid #ff9500';
-          el.style.backgroundColor = 'rgba(255,149,0,0.35)';
-          setTimeout(function () {
-            try { el.style.outline = oldOutline; el.style.backgroundColor = oldBg; } catch (e) {}
-          }, 4000);
-        } catch (e) {}
+        return /账号|密码|验证码|account|password|captcha|公式|formula|替换为|replace with/.test(m);
       }
       function fillInput(win, el, text) {
         try { el.focus({preventScroll: false}); } catch (e) { try { el.focus(); } catch (e2) {} }
@@ -826,24 +898,6 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
           } catch (e) {}
         });
       }
-      function clickNext(win, el) {
-        var node = el;
-        for (var level = 0; level < 4 && node; level++) {
-          try {
-            var btns = node.querySelectorAll('button, [role="button"], a');
-            for (var i = 0; i < btns.length; i++) {
-              var t = ((btns[i].innerText || btns[i].textContent || '') + ' '
-                + (btns[i].getAttribute && (btns[i].getAttribute('aria-label') || ''))).trim();
-              if (/^(下一个|查找下一个|查找|搜索|find next|next)$/i.test(t) && visible(btns[i])) {
-                btns[i].click();
-                return true;
-              }
-            }
-          } catch (e) {}
-          node = node.parentElement;
-        }
-        return false;
-      }
       function counts() {
         var canvas = 0, inputs = 0, frames = 0;
         docs().forEach(function (win) {
@@ -855,203 +909,186 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         });
         return {canvas: canvas, inputs: inputs, iframes: frames};
       }
+      function norm(s) {
+        return String(s == null ? '' : s).toUpperCase().replace(/[\\s\\-]/g, '');
+      }
+      function colLetter(idx) {
+        var s = '', n = idx + 1;
+        while (n > 0) {
+          var rem = (n - 1) % 26;
+          s = String.fromCharCode(65 + rem) + s;
+          n = Math.floor((n - 1) / 26);
+        }
+        return s;
+      }
+      // 整行拼成「列名：值」多行；header 是表头行各列名（可空）。
+      function rowText(cells, header) {
+        var out = [];
+        for (var c = 0; c < cells.length && out.length < 24; c++) {
+          var v = cells[c];
+          if (v == null || String(v).trim() === '') continue;
+          var label = (header && header[c] && String(header[c]).trim())
+            ? String(header[c]).trim().slice(0, 20) : colLetter(c) + '列';
+          out.push(label + '：' + String(v).trim().slice(0, 80));
+        }
+        return out.join('\\n');
+      }
+      function findHeader(rows, hitRow) {
+        for (var r = 0; r < Math.min(rows.length, 6); r++) {
+          if (r === hitRow) continue;
+          var cells = rows[r] || [], n = 0;
+          for (var c = 0; c < cells.length; c++) {
+            if (cells[c] != null && String(cells[c]).trim() !== '') n++;
+          }
+          if (n >= 2) return cells;
+        }
+        return null;
+      }
       try {
-        if (STAGE === 'dom') {
-          var c0 = counts();
-          var needles = [{text: VIN, kind: 'full'}, {text: LAST6, kind: 'last6'}];
-          for (var n = 0; n < needles.length; n++) {
-            var needle = needles[n].text, found = 0, firstEl = null, firstNode = null, firstIdx = -1;
-            docs().forEach(function (win) {
-              var doc = win.document;
-              try {
-                var walker = doc.createTreeWalker(doc.body || doc, 4, null);
-                var node, seen = 0;
-                while ((node = walker.nextNode()) && seen < 30000) {
-                  seen++;
-                  var parent = node.parentElement;
-                  if (!parent) continue;
-                  var ptag = (parent.tagName || '').toUpperCase();
-                  if (ptag === 'SCRIPT' || ptag === 'STYLE' || ptag === 'TEXTAREA') continue;
-                  var txt = (node.nodeValue || '').toUpperCase();
-                  var idx = txt.indexOf(needle);
-                  while (idx !== -1) {
-                    found++;
-                    if (!firstNode) { firstNode = node; firstEl = parent; firstIdx = idx; }
-                    idx = txt.indexOf(needle, idx + needle.length);
-                  }
-                }
-              } catch (e) {}
-              inputsOf(win).forEach(function (el) {
-                try {
-                  if (isFindLike(el) || isNameBoxLike(el)) return;
-                  var v = (el.value || el.textContent || '').toUpperCase();
-                  if (v.indexOf(needle) !== -1) {
-                    found++;
-                    if (!firstEl) firstEl = el;
-                  }
-                } catch (e) {}
-              });
-              try {
-                var titled = doc.querySelectorAll('[title], [aria-label]');
-                for (var i = 0; i < titled.length && i < 5000; i++) {
-                  var a = (((titled[i].getAttribute('title') || '') + ' '
-                    + (titled[i].getAttribute('aria-label') || ''))).toUpperCase();
-                  if (a.indexOf(needle) !== -1 && !isFindLike(titled[i])) {
-                    found++;
-                    if (!firstEl) firstEl = titled[i];
-                  }
-                }
-              } catch (e) {}
-            });
-            if (found > 0 && firstEl) {
-              highlight(firstEl);
-              if (firstNode) {
-                try {
-                  var win0 = firstEl.ownerDocument.defaultView;
-                  var range = firstEl.ownerDocument.createRange();
-                  range.setStart(firstNode, firstIdx);
-                  range.setEnd(firstNode, firstIdx + needle.length);
-                  var sel = win0.getSelection();
-                  sel.removeAllRanges(); sel.addRange(range);
-                } catch (e) {}
+        if (STAGE === 'ready') {
+          var c1 = counts();
+          var hasModel = false;
+          docs().forEach(function (win) {
+            try { if (win.SpreadsheetApp && win.SpreadsheetApp.workbook) hasModel = true; } catch (e) {}
+          });
+          return JSON.stringify({
+            ready: document.readyState === 'complete' && (c1.canvas > 0 || hasModel),
+            canvas: c1.canvas, model: hasModel,
+            login: /login/.test(location.href)});
+        }
+        if (STAGE === 'model') {
+          // 腾讯表格页面内部模型：SpreadsheetApp.workbook
+          // .worksheetManager.getSheetList()，每张表
+          // getCellDataAtPosition(r,c) 给 {value, formattedValue}。
+          var c2 = counts();
+          var appWin = null, app = null;
+          docs().forEach(function (win) {
+            try {
+              if (!app && win.SpreadsheetApp && win.SpreadsheetApp.workbook
+                  && win.SpreadsheetApp.workbook.worksheetManager) {
+                app = win.SpreadsheetApp; appWin = win;
               }
-              return JSON.stringify({found: found, match: needles[n].kind,
-                canvas: c0.canvas, inputs: c0.inputs, iframes: c0.iframes});
+            } catch (e) {}
+          });
+          if (!app) {
+            var probe = [];
+            try {
+              Object.keys(window).forEach(function (k) {
+                if (/sheet|workbook|spread|clientVars/i.test(k)) probe.push(k);
+              });
+            } catch (e) {}
+            return JSON.stringify({available: false, canvas: c2.canvas,
+              probe: probe.length ? ('只有 ' + probe.slice(0, 6).join('/')) : '无 SpreadsheetApp'});
+          }
+          var wb = app.workbook;
+          var list = [];
+          try { list = wb.worksheetManager.getSheetList() || []; } catch (e) {}
+          // 当前 tab 参数对应的工作表先查。
+          var tabId = '';
+          try { tabId = new URLSearchParams(location.search).get('tab') || ''; } catch (e) {}
+          var ordered = list.slice().sort(function (a, b) {
+            var ai = '', bi = '';
+            try { ai = String(a.getSheetId()); } catch (e) {}
+            try { bi = String(b.getSheetId()); } catch (e) {}
+            return (bi === tabId ? 1 : 0) - (ai === tabId ? 1 : 0);
+          });
+          function cellText(ws, r, c) {
+            try {
+              var cell = ws.getCellDataAtPosition(r, c);
+              if (!cell) return '';
+              var fmt = null;
+              try {
+                if (cell.formattedValue && typeof cell.formattedValue.value === 'string') {
+                  fmt = cell.formattedValue.value;
+                }
+              } catch (e) {}
+              var v = (fmt != null && fmt !== '') ? fmt : cell.value;
+              if (v == null || typeof v === 'object') return fmt || '';
+              return String(v);
+            } catch (e) { return ''; }
+          }
+          var hits = [], scanned = 0, truncated = false;
+          var MAX_CELLS = 600000;
+          for (var pass = 0; pass < 2 && hits.length === 0; pass++) {
+            var needle = pass === 0 ? norm(VIN) : LAST6;
+            for (var si = 0; si < ordered.length && hits.length < 5; si++) {
+              var ws = ordered[si];
+              var sheetName = '', rows = 0, cols = 0;
+              try {
+                sheetName = String(ws.getSheetName());
+                rows = Math.min(ws.getRowCount() || 0, 30000);
+                cols = Math.min(ws.getColCount() || 0, 80);
+              } catch (e) { continue; }
+              for (var r = 0; r < rows && hits.length < 5; r++) {
+                // 只搜 A 列（车架号列），其它列不搜。
+                {
+                  var c = 0;
+                  if (scanned >= MAX_CELLS) { truncated = true; break; }
+                  scanned++;
+                  var txt = cellText(ws, r, c);
+                  if (!txt || norm(txt).indexOf(needle) === -1) continue;
+                  var rowCells = [];
+                  for (var cc = 0; cc < cols; cc++) rowCells.push(cellText(ws, r, cc));
+                  var headRows = [];
+                  for (var hr = 0; hr < Math.min(rows, 6); hr++) {
+                    var hc = [];
+                    for (var hcc = 0; hcc < cols; hcc++) hc.push(cellText(ws, hr, hcc));
+                    headRows.push(hc);
+                  }
+                  hits.push({sheet: sheetName, row: r, col: c,
+                    ref: colLetter(c) + (r + 1),
+                    match: pass === 0 ? 'full' : 'last6',
+                    rowText: rowText(rowCells, findHeader(headRows, r))});
+                }
+                if (truncated) break;
+              }
+              if (truncated) break;
             }
           }
-          return JSON.stringify({found: 0, match: '',
-            canvas: c0.canvas, inputs: c0.inputs, iframes: c0.iframes});
-        }
-        if (STAGE === 'ctrlf' || STAGE === 'metaf') {
-          var before = [];
-          docs().forEach(function (win) {
-            inputsOf(win).forEach(function (el) { if (visible(el)) before.push(sig(el)); });
-          });
-          window.__ydbFindBefore = before;
-          var dispatched = 0;
-          docs().forEach(function (win) {
-            var doc = win.document;
-            var targets = [doc, doc.body, doc.activeElement];
-            try {
-              var canvases = doc.querySelectorAll('canvas');
-              for (var i = 0; i < canvases.length; i++) targets.push(canvases[i]);
-              var editors = doc.querySelectorAll(
-                '[class*="editor"], [class*="sheet"], [class*="canvas"], [tabindex]');
-              for (var j = 0; j < editors.length && j < 12; j++) targets.push(editors[j]);
-            } catch (e) {}
-            try {
-              var focusable = doc.querySelector('canvas, [class*="editor"], [class*="sheet"]');
-              if (focusable && focusable.focus) {
-                if (!focusable.hasAttribute('tabindex')) focusable.setAttribute('tabindex', '-1');
-                focusable.focus({preventScroll: true});
-              }
-            } catch (e) {}
-            targets.forEach(function (t) {
-              if (!t || !t.dispatchEvent) return;
-              ['keydown', 'keypress', 'keyup'].forEach(function (type) {
-                try {
-                  var ev = new win.KeyboardEvent(type, {
-                    key: 'f', code: 'KeyF', bubbles: true, cancelable: true,
-                    ctrlKey: STAGE === 'ctrlf', metaKey: STAGE === 'metaf'});
-                  try {
-                    Object.defineProperty(ev, 'keyCode', {get: function () { return 70; }});
-                    Object.defineProperty(ev, 'which', {get: function () { return 70; }});
-                  } catch (e) {}
-                  t.dispatchEvent(ev);
-                  dispatched++;
-                } catch (e) {}
-              });
+          // 命中后尽力内部定位：只调选中/激活类方法，不改数据。
+          var located = false;
+          if (hits.length) {
+            var h0 = hits[0];
+            var ws0 = null;
+            ordered.forEach(function (w) {
+              try { if (String(w.getSheetName()) === h0.sheet) ws0 = w; } catch (e) {}
             });
-          });
-          return JSON.stringify({dispatched: dispatched});
-        }
-        if (STAGE === 'fillfind') {
-          var beforeSet = window.__ydbFindBefore || [];
-          var best = null, bestScore = -1, bestWin = null, candCount = 0;
-          docs().forEach(function (win) {
-            inputsOf(win).forEach(function (el) {
-              if (!visible(el) || isBadInput(el) || isNameBoxLike(el)) return;
-              candCount++;
-              var score = 0;
-              if (isFindLike(el)) score += 5;
-              if (beforeSet.indexOf(sig(el)) === -1) score += 4;
-              var v = (el.value || el.textContent || '').trim();
-              if (!v) score += 1;
-              try { if (el.getBoundingClientRect().top < 220) score += 1; } catch (e) {}
-              if (score > bestScore) { bestScore = score; best = el; bestWin = win; }
+            var tries = [];
+            try { if (wb.worksheetManager.setActiveSheet && ws0) tries.push(function () { wb.worksheetManager.setActiveSheet(ws0.getSheetId()); }); } catch (e) {}
+            try { if (wb.worksheetManager.activateSheet && ws0) tries.push(function () { wb.worksheetManager.activateSheet(ws0.getSheetId()); }); } catch (e) {}
+            try { if (ws0 && ws0.setActiveCell) tries.push(function () { ws0.setActiveCell(h0.row, h0.col); }); } catch (e) {}
+            try { if (ws0 && ws0.selectCell) tries.push(function () { ws0.selectCell(h0.row, h0.col); }); } catch (e) {}
+            try { if (ws0 && ws0.setSelection) tries.push(function () { ws0.setSelection(h0.row, h0.col, h0.row, h0.col); }); } catch (e) {}
+            tries.forEach(function (fn) {
+              try { fn(); located = true; } catch (e) {}
             });
-          });
-          // 认不准就不填，免得把车架号填进单元格改了表。
-          if (!best || bestScore < 5) {
-            return JSON.stringify({filled: false, candidates: candCount, score: bestScore});
+            h0.located = located;
           }
-          fillInput(bestWin, best, VIN);
-          var clicked = clickNext(bestWin, best);
-          return JSON.stringify({filled: true, desc: desc(best), score: bestScore,
-            candidates: candCount, clickedNext: clicked});
+          return JSON.stringify({available: true, sheets: list.length,
+            scanned: scanned, truncated: truncated, canvas: c2.canvas, hits: hits});
         }
-        if (STAGE === 'checkresult') {
-          var verdict = 'unknown', detail = '', highlights = 0, firstHi = null;
-          docs().forEach(function (win) {
-            var doc = win.document;
-            try {
-              var marks = doc.querySelectorAll(
-                'mark, [class*="find-highlight"], [class*="search-highlight"], [class*="highlight"]');
-              for (var i = 0; i < marks.length; i++) {
-                if (visible(marks[i])) {
-                  highlights++;
-                  if (!firstHi) firstHi = marks[i];
+        if (STAGE === 'gotocell') {
+          // VIN 参数此时是「单元格号|工作表名」：先点工作表标签，
+          // 再往名称框填单元格号回车定位（电脑版公式栏左边）。
+          var parts = VIN.split('|');
+          var ref = parts[0], sheetName2 = parts.slice(1).join('|');
+          if (sheetName2) {
+            var bestTab = null, bestTabArea = 1e18;
+            docs().forEach(function (win) {
+              try {
+                var els = win.document.querySelectorAll('div, span, li, a, button');
+                for (var i = 0; i < els.length && i < 8000; i++) {
+                  var t = (els[i].innerText || els[i].textContent || '').trim();
+                  if (t !== sheetName2 || !visible(els[i])) continue;
+                  var rc = els[i].getBoundingClientRect();
+                  var area = rc.width * rc.height;
+                  if (area > 0 && area < bestTabArea) { bestTabArea = area; bestTab = els[i]; }
                 }
-              }
-            } catch (e) {}
-            try {
-              var els = doc.querySelectorAll('div, span, p, label');
-              for (var j = 0; j < els.length && j < 8000; j++) {
-                var el = els[j];
-                if (el.children && el.children.length > 0) continue;
-                var t = (el.innerText || el.textContent || '').trim();
-                if (!t || t.length > 40 || !visible(el)) continue;
-                if (/无结果|未找到|没有找到|找不到|0\\s*个结果|0\\s*\\/\\s*0/.test(t)) {
-                  verdict = 'notfound'; detail = t;
-                } else if (verdict !== 'notfound') {
-                  var m = t.match(/([1-9][0-9]*)\\s*\\/\\s*([1-9][0-9]*)/);
-                  var m2 = t.match(/找到\\s*([1-9][0-9]*)\\s*(个|处|条)/);
-                  if (m) { verdict = 'found'; detail = '第 ' + m[1] + ' / 共 ' + m[2] + ' 处'; }
-                  else if (m2) { verdict = 'found'; detail = '共 ' + m2[1] + ' 处'; }
-                }
-              }
-            } catch (e) {}
-          });
-          if (verdict === 'unknown' && highlights > 0) {
-            verdict = 'found';
-            detail = '高亮 ' + highlights + ' 处';
+              } catch (e) {}
+            });
+            if (bestTab) { try { bestTab.click(); } catch (e) {} }
           }
-          if (verdict === 'found' && firstHi) highlight(firstHi);
-          return JSON.stringify({verdict: verdict, detail: detail, highlights: highlights});
-        }
-        if (STAGE === 'clickmenu') {
-          var bestBtn = null, bestArea = 1e18;
-          docs().forEach(function (win) {
-            try {
-              var els = win.document.querySelectorAll(
-                'button, [role="button"], a, li, div, span');
-              for (var i = 0; i < els.length && i < 8000; i++) {
-                var el = els[i];
-                var t = (el.innerText || el.textContent || '').trim();
-                if (!/^(查找|查找和替换|搜索|查找\\/替换)$/.test(t)) continue;
-                if (!visible(el)) continue;
-                var r = el.getBoundingClientRect();
-                var area = r.width * r.height;
-                if (area > 0 && area < bestArea) { bestArea = area; bestBtn = el; }
-              }
-            } catch (e) {}
-          });
-          if (!bestBtn) return JSON.stringify({clicked: false});
-          try { bestBtn.click(); } catch (e) { return JSON.stringify({clicked: false}); }
-          return JSON.stringify({clicked: true, desc: desc(bestBtn)});
-        }
-        if (STAGE === 'namebox') {
-          var bestBox = null, bestBoxScore = -1, bestBoxWin = null;
+          var bestBox2 = null, bestScore2 = -1, bestWin2 = null;
           docs().forEach(function (win) {
             inputsOf(win).forEach(function (el) {
               if (!visible(el) || isBadInput(el) || isFindLike(el)) return;
@@ -1059,16 +1096,244 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
               if (isNameBoxLike(el)) score += 6;
               var v = (el.value || '').trim();
               try {
-                var r = el.getBoundingClientRect();
-                if (/^[A-Za-z]{1,3}[0-9]+$/.test(v) && r.top < 180 && r.left < 260
-                    && r.width < 200) score += 5;
+                var r2 = el.getBoundingClientRect();
+                if (/^[A-Za-z]{1,3}[0-9]+$/.test(v) && r2.top < 300
+                    && r2.left < 500 && r2.width < 300) score += 5;
               } catch (e) {}
-              if (score > bestBoxScore) { bestBoxScore = score; bestBox = el; bestBoxWin = win; }
+              if (score > bestScore2) { bestScore2 = score; bestBox2 = el; bestWin2 = win; }
             });
           });
-          if (!bestBox || bestBoxScore < 5) return JSON.stringify({filled: false});
-          fillInput(bestBoxWin, bestBox, VIN);
-          return JSON.stringify({filled: true, desc: desc(bestBox), score: bestBoxScore});
+          if (!bestBox2 || bestScore2 < 5) return JSON.stringify({filled: false});
+          fillInput(bestWin2, bestBox2, ref);
+          return JSON.stringify({filled: true, desc: desc(bestBox2)});
+        }
+        if (STAGE === 'exportstart') {
+          // 兜底：腾讯官方导出接口拿 xlsx，页面内解压解析搜 VIN。
+          // 异步跑，结果存 window.__ydbExportSearch，Swift 轮询。
+          // 只读导出，不改表；下载地址不回传 Swift、不进诊断。
+          window.__ydbExportSearch = {done: false};
+          var vinNeedle = norm(VIN), last6Needle = LAST6;
+          (async function () {
+            function fail(msg) {
+              window.__ydbExportSearch = {done: true, error: String(msg).slice(0, 80)};
+            }
+            try {
+              var cv = window.clientVars || {};
+              var docId = cv.localPadId || cv.padId
+                || location.pathname.split('/').filter(Boolean).pop();
+              if (!docId) return fail('拿不到文档 id');
+              var sid = '';
+              try {
+                var entries = performance.getEntriesByType('resource');
+                for (var i = 0; i < entries.length; i++) {
+                  var mm = entries[i].name.match(/[?&]sid=([^&#]+)/);
+                  if (mm) { sid = decodeURIComponent(mm[1]); break; }
+                }
+              } catch (e) {}
+              if (!sid) {
+                try { sid = new URLSearchParams(location.search).get('sid') || ''; } catch (e) {}
+              }
+              if (!sid) {
+                try {
+                  var ccl = cv.collab_client_vars || {};
+                  if (ccl.client && ccl.client.sid) sid = String(ccl.client.sid);
+                } catch (e) {}
+              }
+              var q = 'wedoc_xsrf=1' + (sid ? '&sid=' + encodeURIComponent(sid) : '');
+              var body = new URLSearchParams();
+              body.set('docId', docId);
+              body.set('version', '2');
+              body.set('captchaTicket', '');
+              body.set('captchaRandstr', '');
+              var resp = await fetch('/v1/export/export_office?' + q, {
+                method: 'POST', credentials: 'include',
+                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                body: body.toString()});
+              var j = null;
+              try { j = await resp.json(); } catch (e) {}
+              if (!resp.ok || !j || j.ret !== 0 || !j.operationId) {
+                return fail('导出接口 ret=' + (j && j.ret) + ' ' + ((j && j.msg) || resp.status));
+              }
+              var fileUrl = '';
+              for (var p = 0; p < 60; p++) {
+                await new Promise(function (res) { setTimeout(res, p === 0 ? 600 : 1200); });
+                var pr = await fetch('/v1/export/query_progress?operationId='
+                  + encodeURIComponent(j.operationId) + '&timestamp=' + Date.now(),
+                  {credentials: 'include'});
+                var pj = null;
+                try { pj = await pr.json(); } catch (e) {}
+                if (!pr.ok || (pj && pj.ret !== undefined && pj.ret !== 0)) {
+                  return fail('导出进度 ret=' + (pj && pj.ret) + ' ' + ((pj && pj.msg) || pr.status));
+                }
+                if (pj && pj.status === 'Done') { fileUrl = pj.file_url || ''; break; }
+                if (pj && pj.status && ['Processing', 'Pending', 'Waiting'].indexOf(pj.status) === -1) {
+                  return fail('导出状态 ' + pj.status);
+                }
+              }
+              if (!fileUrl) return fail('导出超时或没给文件');
+              var fr = await fetch(fileUrl, {credentials: 'include'});
+              if (!fr.ok) return fail('下载导出文件 HTTP ' + fr.status);
+              var buf = await fr.arrayBuffer();
+              if (buf.byteLength > 40 * 1024 * 1024) return fail('导出文件太大');
+              // 解析 xlsx（zip）：中央目录找各 xml，deflate 用
+              // DecompressionStream 解，stored 直接读。
+              var dv = new DataView(buf);
+              var u8 = new Uint8Array(buf);
+              var eocd = -1;
+              for (var s = buf.byteLength - 22; s >= Math.max(0, buf.byteLength - 65558); s--) {
+                if (dv.getUint32(s, true) === 0x06054b50) { eocd = s; break; }
+              }
+              if (eocd < 0) return fail('导出文件不是 xlsx');
+              var count = dv.getUint16(eocd + 10, true);
+              var cdOff = dv.getUint32(eocd + 16, true);
+              var files = {};
+              var pos = cdOff;
+              for (var ci = 0; ci < count; ci++) {
+                if (dv.getUint32(pos, true) !== 0x02014b50) break;
+                var method = dv.getUint16(pos + 10, true);
+                var compSize = dv.getUint32(pos + 20, true);
+                var nameLen = dv.getUint16(pos + 28, true);
+                var extraLen = dv.getUint16(pos + 30, true);
+                var commentLen = dv.getUint16(pos + 32, true);
+                var localOff = dv.getUint32(pos + 42, true);
+                var name = new TextDecoder().decode(u8.subarray(pos + 46, pos + 46 + nameLen));
+                files[name] = {method: method, compSize: compSize, localOff: localOff};
+                pos += 46 + nameLen + extraLen + commentLen;
+              }
+              async function readText(name) {
+                var f = files[name];
+                if (!f) return '';
+                var lnLen = dv.getUint16(f.localOff + 26, true);
+                var leLen = dv.getUint16(f.localOff + 28, true);
+                var start = f.localOff + 30 + lnLen + leLen;
+                var comp = u8.subarray(start, start + f.compSize);
+                if (f.method === 0) return new TextDecoder().decode(comp);
+                if (typeof DecompressionStream === 'undefined') {
+                  throw new Error('系统不支持解压导出文件');
+                }
+                var stream = new Blob([comp]).stream()
+                  .pipeThrough(new DecompressionStream('deflate-raw'));
+                return await new Response(stream).text();
+              }
+              function parseXml(text) {
+                return new DOMParser().parseFromString(text, 'text/xml');
+              }
+              var shared = [];
+              var ssText = await readText('xl/sharedStrings.xml');
+              if (ssText) {
+                var ssDoc = parseXml(ssText);
+                var sis = ssDoc.getElementsByTagName('si');
+                for (var a = 0; a < sis.length; a++) {
+                  var ts = sis[a].getElementsByTagName('t'), joined = '';
+                  for (var b = 0; b < ts.length; b++) joined += ts[b].textContent || '';
+                  shared.push(joined);
+                }
+              }
+              var wbText = await readText('xl/workbook.xml');
+              var relsText = await readText('xl/_rels/workbook.xml.rels');
+              var relMap = {};
+              if (relsText) {
+                var relDoc = parseXml(relsText);
+                var rels = relDoc.getElementsByTagName('Relationship');
+                for (var rI = 0; rI < rels.length; rI++) {
+                  var target = rels[rI].getAttribute('Target') || '';
+                  if (target.charAt(0) === '/') target = target.slice(1);
+                  else if (target.indexOf('xl/') !== 0) target = 'xl/' + target;
+                  relMap[rels[rI].getAttribute('Id')] = target;
+                }
+              }
+              var sheetDefs = [];
+              if (wbText) {
+                var wbDoc = parseXml(wbText);
+                var shEls = wbDoc.getElementsByTagName('sheet');
+                for (var sI = 0; sI < shEls.length; sI++) {
+                  var rid = '';
+                  var attrs = shEls[sI].attributes;
+                  for (var aI = 0; aI < attrs.length; aI++) {
+                    if (attrs[aI].localName === 'id') rid = attrs[aI].value;
+                  }
+                  sheetDefs.push({name: shEls[sI].getAttribute('name') || ('工作表' + (sI + 1)),
+                    path: relMap[rid] || ('xl/worksheets/sheet' + (sI + 1) + '.xml')});
+                }
+              }
+              if (!sheetDefs.length) {
+                Object.keys(files).forEach(function (nm) {
+                  if (/^xl\\/worksheets\\/sheet\\d+\\.xml$/.test(nm)) {
+                    sheetDefs.push({name: nm, path: nm});
+                  }
+                });
+              }
+              var allSheets = [];
+              for (var dI = 0; dI < sheetDefs.length; dI++) {
+                var xml = await readText(sheetDefs[dI].path);
+                if (!xml) continue;
+                var doc = parseXml(xml);
+                var rowEls = doc.getElementsByTagName('row');
+                var rowsMap = {}, maxRow = -1;
+                for (var rJ = 0; rJ < rowEls.length; rJ++) {
+                  var rNum = parseInt(rowEls[rJ].getAttribute('r') || '0', 10) - 1;
+                  if (rNum < 0) rNum = rJ;
+                  var cells = [];
+                  var cEls = rowEls[rJ].getElementsByTagName('c');
+                  for (var cJ = 0; cJ < cEls.length; cJ++) {
+                    var refAttr = cEls[cJ].getAttribute('r') || '';
+                    var colM = refAttr.match(/^([A-Z]+)/);
+                    var col = cJ;
+                    if (colM) {
+                      col = 0;
+                      for (var k = 0; k < colM[1].length; k++) {
+                        col = col * 26 + (colM[1].charCodeAt(k) - 64);
+                      }
+                      col -= 1;
+                    }
+                    var tAttr = cEls[cJ].getAttribute('t') || '';
+                    var val = '';
+                    if (tAttr === 'inlineStr') {
+                      var its = cEls[cJ].getElementsByTagName('t');
+                      for (var tJ = 0; tJ < its.length; tJ++) val += its[tJ].textContent || '';
+                    } else {
+                      var vEls = cEls[cJ].getElementsByTagName('v');
+                      var raw = vEls.length ? (vEls[0].textContent || '') : '';
+                      val = tAttr === 's' ? (shared[parseInt(raw, 10)] || '') : raw;
+                    }
+                    cells[col] = val;
+                  }
+                  rowsMap[rNum] = cells;
+                  if (rNum > maxRow) maxRow = rNum;
+                }
+                var rowsArr = [];
+                for (var rr = 0; rr <= maxRow; rr++) rowsArr.push(rowsMap[rr] || []);
+                allSheets.push({name: sheetDefs[dI].name, rows: rowsArr});
+              }
+              var expHits = [];
+              for (var pass2 = 0; pass2 < 2 && expHits.length === 0; pass2++) {
+                var needle3 = pass2 === 0 ? vinNeedle : last6Needle;
+                allSheets.forEach(function (sh) {
+                  sh.rows.forEach(function (cells, rIdx) {
+                    if (expHits.length >= 5) return;
+                    // 只搜 A 列（车架号列），其它列不搜。
+                    for (var cIdx = 0; cIdx < 1; cIdx++) {
+                      if (cells[cIdx] && norm(cells[cIdx]).indexOf(needle3) !== -1) {
+                        expHits.push({sheet: sh.name, row: rIdx, col: cIdx,
+                          ref: colLetter(cIdx) + (rIdx + 1),
+                          match: pass2 === 0 ? 'full' : 'last6',
+                          rowText: rowText(cells, findHeader(sh.rows, rIdx))});
+                        break;
+                      }
+                    }
+                  });
+                });
+              }
+              window.__ydbExportSearch = {done: true, hits: expHits,
+                sheets: allSheets.length};
+            } catch (e) {
+              fail(e && e.message ? e.message : e);
+            }
+          })();
+          return JSON.stringify({started: true});
+        }
+        if (STAGE === 'exportpoll') {
+          return JSON.stringify(window.__ydbExportSearch || {done: true, error: '导出没启动'});
         }
         return JSON.stringify({});
       } catch (e) {
@@ -1470,6 +1735,11 @@ extension YuDiaoBiaoWebViewModel: WKNavigationDelegate, WKUIDelegate {
         applyBarsState()
         checkLoginState()
         scheduleBlankCheck()
+        // 扫码搜索自动切电脑版后等这次加载完再继续查找。
+        if let pending = pendingScanReady {
+            pendingScanReady = nil
+            pending()
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1661,7 +1931,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
     @StateObject private var model = YuDiaoBiaoWebViewModel()
     @State private var showDiagnose = false
     @State private var diagnoseText = ""
-    /// 扫码搜索（1.7.53）：扫 VIN 后在表内查找定位。
+    /// 扫码搜索（1.7.54）：扫 VIN 后自动切电脑版在表内查找定位。
     @State private var showingScanSearchScanner = false
     @State private var showInvalidVinAlert = false
 
@@ -1728,7 +1998,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
                     }
                 }
                 if model.isScanSearching {
-                    ProgressView("正在表中查找…")
+                    ProgressView(model.scanSearchProgress)
                         .padding()
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
@@ -1798,6 +2068,39 @@ struct YuDiaoBiaoContentView: View, Equatable {
             Button("好", role: .cancel) {}
         } message: {
             Text(model.scanSearchDiagnose ?? "")
+        }
+        .sheet(isPresented: Binding(
+            get: { model.scanSearchResult != nil },
+            set: { if !$0 { model.scanSearchResult = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("找到这辆车")
+                    .font(.headline)
+                ScrollView {
+                    Text(model.scanSearchResult ?? "")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                HStack(spacing: 12) {
+                    Button("复制整行") {
+                        UIPasteboard.general.string = model.scanSearchResult
+                    }
+                    .buttonStyle(.bordered)
+                    Button("再扫一辆") {
+                        model.scanSearchResult = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            showingScanSearchScanner = true
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer()
+                    Button("好") { model.scanSearchResult = nil }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding()
+            .presentationDetents([.medium, .large])
         }
         .alert("不是完整车架号", isPresented: $showInvalidVinAlert) {
             Button("再扫一次") {
