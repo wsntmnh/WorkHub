@@ -537,23 +537,23 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 扫码搜索（1.7.54）
-    /// 1.7.53 真机诊断：手机版腾讯表格 canvas 渲染，DOM 命中 0、
-    /// 合成 Ctrl+F/Cmd+F 查找框没出现、页面没查找按钮、名称框
-    /// 找不到——手机版根本没有可用的查找入口。1.7.54 换方案：
-    /// 扫码后先自动切电脑版（复用底栏电脑版的桌面 UA，定位后
-    /// 保持电脑版，用户可点底栏切回手机版），再依次试：
-    /// 只搜 A 列（车架号列），不全表乱搜：完整 VIN 优先，
-    /// 没有再按后 6 位在 A 列找；命中定位 A 列对应行并弹
-    /// 整行信息（库位等）。
+    // MARK: - 扫码搜索（1.7.55 手机版内查找）
+    /// 1.7.54 扫码后自动切电脑版只搜 A 列；1.7.55 按要求改回
+    /// 手机版内搜索：扫码不打开电脑版（不切桌面 UA、不因查找
+    /// 重载）；若当前手动停在电脑版，先切回手机版再找。手机版
+    /// 是 canvas 渲染、没有查找框/名称框，所以在页面内本地搜：
+    /// 只搜 A 列（车架号列），不全表乱搜：完整 VIN 优先，没有
+    /// 再按后 6 位在 A 列找；命中在手机版内定位 A 列对应行
+    /// （内部模型选中/滚动 + canvas 滚动），并弹整行信息兜底
+    /// （库位等），定位没确认到也不影响看整行。
     /// ①页面内部表格模型 SpreadsheetApp.workbook 直接读
-    ///   A 列单元格，命中尝试内部选中 / 名称框填 A 行号定位；
+    ///   A 列单元格（手机版同源模型），命中内部选中定位；
     /// ②兜底：走腾讯官方导出接口拿 xlsx，在页面内解压解析、
-    ///   本地只搜 A 列，命中弹整行信息，不改表。
+    ///   本地只搜 A 列，命中同样尝试手机版内定位 + 弹整行。
     /// 不用腾讯查找框/DOM 全文查找：那是全表搜、不限列，
     /// 且手机版真机已证查找框打不开。
-    /// 只查找定位，不改表格内容：填的只认查找框/定位框，
-    /// 认不准就不填，绝不往单元格编辑框里填。
+    /// 只查找定位，不改表格内容：填的只认名称框（手机版一般
+    /// 没有），认不准就不填，绝不往单元格编辑框里填。
     @Published var scanSearchToast: String?
     @Published var scanSearchDiagnose: String?
     /// 命中时弹的整行信息（工作表名 + 第几行 + 各列值）。
@@ -561,7 +561,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
     @Published var isScanSearching = false
     @Published var scanSearchProgress = "正在表中查找…"
     private var scanSearchToken = 0
-    /// 自动切电脑版后等页面加载完再继续查找的回调。
+    /// 当前在电脑版时切回手机版后，等页面加载完再继续查找的回调。
     private var pendingScanReady: (() -> Void)?
 
     func searchScannedVin(_ vin: String) {
@@ -575,7 +575,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         var canvasCount = 0
         var modelNote = "未试"
         var exportNote = "未试"
-        var switchedToDesktop = false
+        var switchedToMobile = false
 
         func finish(toast: String) {
             guard token == scanSearchToken else { return }
@@ -600,9 +600,9 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
             // 兜底：把扫到的车架号复制好，用户可手动打开查找框粘贴。
             UIPasteboard.general.string = vin
             var out: [String] = []
-            out.append(switchedToDesktop
-                ? "已自动切电脑版查找（保持电脑版，底栏可切回手机版）"
-                : "电脑版查找")
+            out.append(switchedToMobile
+                ? "已切回手机版查找（未打开电脑版）"
+                : "手机版内查找（未打开电脑版）")
             out.append("A列查找：表格模型\(modelNote)")
             out.append("导出核对：\(exportNote)")
             out.append("canvas \(canvasCount) 个，只搜A列车架号列")
@@ -668,7 +668,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                             let located = g["filled"] as? Bool == true
                             after(0.6) {
                                 showResult(body + (located
-                                    ? "\n已尝试在表中定位到 \(ref)，关掉弹窗可看。"
+                                    ? "\n已尝试在手机版定位到 \(ref)，关掉弹窗可看。"
                                     : "\n表中定位没确认到，以上整行信息为准。"))
                             }
                         }
@@ -679,14 +679,14 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
             }
         }
         func tryExport() {
-            self.scanSearchProgress = "导出表格核对A列中…"
+            self.scanSearchProgress = "手机版内导出核对A列中…"
             self.runScanSearchStage("exportstart", vin: vin) { _ in
                 after(1.5) { pollExport(0) }
             }
         }
         // 第①路：页面内部表格模型直接读单元格。
         func tryModel() {
-            self.scanSearchProgress = "读表格A列查找中…"
+            self.scanSearchProgress = "手机版内读A列查找中…"
             self.runScanSearchStage("model", vin: vin) { r in
                 canvasCount = num(r, "canvas")
                 let hits = r["hits"] as? [[String: Any]] ?? []
@@ -716,14 +716,14 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                             || first["located"] as? Bool == true
                         after(0.6) {
                             showResult(body + (located
-                                ? "\n已尝试在表中定位到 \(ref)，关掉弹窗可看。"
+                                ? "\n已尝试在手机版定位到 \(ref)，关掉弹窗可看。"
                                 : "\n表中定位没确认到，以上整行信息为准。"))
                         }
                     }
                 }
             }
         }
-        // 等电脑版页面就绪（有 canvas 或表格模型）再开始找；
+        // 等手机版页面就绪（有 canvas 或表格模型）再开始找；
         // 最多等约 15 秒，超时也照常试各路。
         func waitReady(_ attempt: Int) {
             self.runScanSearchStage("ready", vin: vin) { r in
@@ -738,15 +738,17 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
                 }
             }
         }
-        // 入口：手机版先自动切电脑版（桌面 UA + 重载，登录态在
-        // Cookie 里不掉），加载完再找；定位后保持电脑版。
-        if useDesktopUA {
+        // 入口：不打开电脑版。已在手机版就直接在当前页找（不切
+        // UA、不重载）；手动停在电脑版时切回手机版（UA 切回默认
+        // + 重载，登录态在 Cookie 里不掉），加载完再找。
+        if !useDesktopUA {
+            scanSearchProgress = "手机版内查找A列中…"
             waitReady(0)
         } else {
-            switchedToDesktop = true
-            scanSearchProgress = "已自动切电脑版，加载后查找…"
-            useDesktopUA = true
-            webView.customUserAgent = desktopUserAgent
+            switchedToMobile = true
+            scanSearchProgress = "切回手机版，加载后查找…"
+            useDesktopUA = false
+            webView.customUserAgent = nil
             pendingScanReady = { [weak self] in
                 guard let self, token == self.scanSearchToken else { return }
                 // didFinish 后再等表格画出来，靠 waitReady 轮询。
@@ -760,7 +762,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
             after(25) {
                 if self.pendingScanReady != nil {
                     self.pendingScanReady = nil
-                    lines.append("电脑版加载等待超时，直接查找")
+                    lines.append("手机版加载等待超时，直接查找")
                     waitReady(0)
                 }
             }
@@ -944,13 +946,189 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
         return null;
       }
+
+      // 手机版内部模型：与电脑版同源 SpreadsheetApp，手机版可能
+      // 没有 worksheetManager，只有 workbook.activeSheet，都认。
+      function spreadsheetApp() {
+        var found = null;
+        docs().forEach(function (win) {
+          try {
+            if (!found && win.SpreadsheetApp && win.SpreadsheetApp.workbook) {
+              found = win.SpreadsheetApp;
+            }
+          } catch (e) {}
+        });
+        return found;
+      }
+      function sheetListOf(app) {
+        try {
+          var wm = app.workbook.worksheetManager;
+          if (wm && wm.getSheetList) {
+            var list = wm.getSheetList() || [];
+            if (list.length) return list;
+          }
+        } catch (e) {}
+        try {
+          if (app.workbook.activeSheet) return [app.workbook.activeSheet];
+        } catch (e) {}
+        try {
+          if (app.workbook.getActiveSheet) {
+            var one = app.workbook.getActiveSheet();
+            if (one) return [one];
+          }
+        } catch (e) {}
+        return [];
+      }
+      function sheetNameOf(ws) {
+        try { if (ws.getSheetName) return String(ws.getSheetName()); } catch (e) {}
+        try { return String(ws.sheetName || ws.name || ws.title || ''); } catch (e) { return ''; }
+      }
+      function sheetIdOf(ws) {
+        try { if (ws.getSheetId) return String(ws.getSheetId()); } catch (e) {}
+        try { return String(ws.sheetId || ws.id || ''); } catch (e) { return ''; }
+      }
+      function selectionMatches(app, row, col) {
+        try {
+          var view = app.view;
+          if (!view || !view.getSelectionRanges) return false;
+          var ranges = view.getSelectionRanges() || [];
+          for (var i = 0; i < ranges.length; i++) {
+            var g = ranges[i] || {};
+            var sr = (g.startRowIndex != null ? g.startRowIndex : g.startRow);
+            var sc = (g.startColIndex != null ? g.startColIndex : g.startCol);
+            if (sr === row && (sc == null || sc === col)) return true;
+          }
+        } catch (e) {}
+        return false;
+      }
+      // 手机版内定位 A 列行：先内部模型选中/滚动（只调选中类
+      // 方法，不改数据），选区核对到目标行即算定位到；内部方法
+      // 不可用时按 areaData 行位置在 canvas 上模拟触摸滚动，
+      // 把目标行滚到屏幕上部。整行弹窗在 Swift 侧兜底显示。
+      function locateCell(app, sheetName, row, col) {
+        var ws = null;
+        if (app) {
+          sheetListOf(app).forEach(function (w) {
+            if (sheetNameOf(w) === sheetName) ws = w;
+          });
+          try {
+            var wm = app.workbook.worksheetManager;
+            if (wm && ws) {
+              if (wm.setActiveSheet) { try { wm.setActiveSheet(sheetIdOf(ws)); } catch (e) {} }
+              if (wm.activateSheet) { try { wm.activateSheet(sheetIdOf(ws)); } catch (e) {} }
+            }
+          } catch (e) {}
+          var sid = ws ? sheetIdOf(ws) : '';
+          var range = {sheetId: sid, startRowIndex: row, startColIndex: col,
+            endRowIndex: row, endColIndex: col,
+            startRow: row, startCol: col, endRow: row, endCol: col};
+          var view = null, canvasObj = null, area = null;
+          try { view = app.view || null; } catch (e) {}
+          try { canvasObj = (view && view.canvas) || null; } catch (e) {}
+          try { area = (canvasObj && canvasObj.areaData) || null; } catch (e) {}
+          var hosts = [view, canvasObj, app.workbook, ws, area];
+          var calls = [
+            ['setSelectionRanges', function (h) { h.setSelectionRanges([range]); }],
+            ['setSelection', function (h) { h.setSelection(range); }],
+            ['setSelection', function (h) { h.setSelection(row, col, row, col); }],
+            ['setActiveRange', function (h) { h.setActiveRange(range); }],
+            ['selectCell', function (h) { h.selectCell(row, col); }],
+            ['setActiveCell', function (h) { h.setActiveCell(row, col); }],
+            ['scrollToCell', function (h) { h.scrollToCell(row, col); }],
+            ['gotoCell', function (h) { h.gotoCell(row, col); }],
+            ['focusCell', function (h) { h.focusCell(row, col); }]
+          ];
+          var attempted = false;
+          for (var hi = 0; hi < hosts.length; hi++) {
+            var host = hosts[hi];
+            if (!host) continue;
+            for (var ci = 0; ci < calls.length; ci++) {
+              if (typeof host[calls[ci][0]] !== 'function') continue;
+              try {
+                calls[ci][1](host);
+                attempted = true;
+                if (selectionMatches(app, row, col)) {
+                  return {located: true, via: 'model', verified: true};
+                }
+              } catch (e) {}
+            }
+          }
+          if (selectionMatches(app, row, col)) {
+            return {located: true, via: 'model', verified: true};
+          }
+          // canvas 触摸滚动：目标行顶边 - 当前滚动量。
+          try {
+            var best = null, bestAreaPx = 0;
+            docs().forEach(function (win) {
+              try {
+                var cvs = win.document.querySelectorAll('canvas');
+                for (var i = 0; i < cvs.length; i++) {
+                  var rc = cvs[i].getBoundingClientRect();
+                  var a = rc.width * rc.height;
+                  if (a > bestAreaPx && rc.width > 80 && rc.height > 80) {
+                    bestAreaPx = a; best = {el: cvs[i], win: win, rect: rc};
+                  }
+                }
+              } catch (e) {}
+            });
+            if (best && area && area.getAreaTopByRow) {
+              var targetTop = area.getAreaTopByRow(row);
+              var curTop = null;
+              var props = ['scrollTop', 'offsetY', 'viewTop', 'scrollY', 'top'];
+              for (var pi = 0; pi < props.length; pi++) {
+                if (typeof area[props[pi]] === 'number') { curTop = area[props[pi]]; break; }
+              }
+              if (curTop == null && view && view.getSelectionRanges) {
+                var rs = view.getSelectionRanges() || [];
+                if (rs.length && rs[0].startRowIndex != null) {
+                  curTop = area.getAreaTopByRow(rs[0].startRowIndex);
+                }
+              }
+              if (curTop != null && typeof targetTop === 'number') {
+                var delta = targetTop - curTop - best.rect.height * 0.3;
+                if (Math.abs(delta) > 8) {
+                  var win2 = best.win, el = best.el;
+                  try {
+                    el.dispatchEvent(new win2.WheelEvent('wheel',
+                      {deltaY: delta, deltaMode: 0, bubbles: true, cancelable: true}));
+                  } catch (e) {}
+                  try {
+                    if (typeof win2.Touch === 'function') {
+                      var cx = best.rect.left + best.rect.width / 2;
+                      var cy = best.rect.top + best.rect.height / 2;
+                      function touchAt(y) {
+                        return new win2.Touch({identifier: 7, target: el,
+                          clientX: cx, clientY: y, pageX: cx, pageY: y});
+                      }
+                      function fire(type, y) {
+                        var t = touchAt(y);
+                        el.dispatchEvent(new win2.TouchEvent(type,
+                          {touches: type === 'touchend' ? [] : [t],
+                           targetTouches: type === 'touchend' ? [] : [t],
+                           changedTouches: [t], bubbles: true, cancelable: true}));
+                      }
+                      fire('touchstart', cy);
+                      var steps = Math.min(60, Math.max(1, Math.ceil(Math.abs(delta) / 220)));
+                      for (var st = 1; st <= steps; st++) {
+                        fire('touchmove', cy - delta * st / steps);
+                      }
+                      fire('touchend', cy - delta);
+                    }
+                  } catch (e) {}
+                  return {located: true, via: 'canvas', verified: false};
+                }
+                return {located: true, via: 'canvas', verified: false};
+              }
+            }
+          } catch (e) {}
+          if (attempted) return {located: true, via: 'model', verified: false};
+        }
+        return {located: false, via: '', verified: false};
+      }
       try {
         if (STAGE === 'ready') {
           var c1 = counts();
-          var hasModel = false;
-          docs().forEach(function (win) {
-            try { if (win.SpreadsheetApp && win.SpreadsheetApp.workbook) hasModel = true; } catch (e) {}
-          });
+          var hasModel = !!spreadsheetApp();
           return JSON.stringify({
             ready: document.readyState === 'complete' && (c1.canvas > 0 || hasModel),
             canvas: c1.canvas, model: hasModel,
@@ -961,15 +1139,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
           // .worksheetManager.getSheetList()，每张表
           // getCellDataAtPosition(r,c) 给 {value, formattedValue}。
           var c2 = counts();
-          var appWin = null, app = null;
-          docs().forEach(function (win) {
-            try {
-              if (!app && win.SpreadsheetApp && win.SpreadsheetApp.workbook
-                  && win.SpreadsheetApp.workbook.worksheetManager) {
-                app = win.SpreadsheetApp; appWin = win;
-              }
-            } catch (e) {}
-          });
+          var app = spreadsheetApp();
           if (!app) {
             var probe = [];
             try {
@@ -981,20 +1151,29 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
               probe: probe.length ? ('只有 ' + probe.slice(0, 6).join('/')) : '无 SpreadsheetApp'});
           }
           var wb = app.workbook;
-          var list = [];
-          try { list = wb.worksheetManager.getSheetList() || []; } catch (e) {}
+          var list = sheetListOf(app);
           // 当前 tab 参数对应的工作表先查。
           var tabId = '';
           try { tabId = new URLSearchParams(location.search).get('tab') || ''; } catch (e) {}
           var ordered = list.slice().sort(function (a, b) {
-            var ai = '', bi = '';
-            try { ai = String(a.getSheetId()); } catch (e) {}
-            try { bi = String(b.getSheetId()); } catch (e) {}
+            var ai = sheetIdOf(a), bi = sheetIdOf(b);
             return (bi === tabId ? 1 : 0) - (ai === tabId ? 1 : 0);
           });
           function cellText(ws, r, c) {
             try {
-              var cell = ws.getCellDataAtPosition(r, c);
+              var cell = null;
+              if (ws.getCellDataAtPosition) cell = ws.getCellDataAtPosition(r, c);
+              if (!cell && ws.cellDataGrid) {
+                var grid = ws.cellDataGrid;
+                if (typeof grid.getCellDataAtPosition === 'function') {
+                  cell = grid.getCellDataAtPosition(r, c);
+                } else if (typeof grid.get === 'function') {
+                  cell = grid.get(r, c);
+                } else if (grid[r] && grid[r][c]) {
+                  cell = grid[r][c];
+                }
+              }
+              if (typeof cell === 'string' || typeof cell === 'number') return String(cell);
               if (!cell) return '';
               var fmt = null;
               try {
@@ -1015,9 +1194,9 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
               var ws = ordered[si];
               var sheetName = '', rows = 0, cols = 0;
               try {
-                sheetName = String(ws.getSheetName());
-                rows = Math.min(ws.getRowCount() || 0, 30000);
-                cols = Math.min(ws.getColCount() || 0, 80);
+                sheetName = sheetNameOf(ws);
+                rows = Math.min((ws.getRowCount ? ws.getRowCount() : (ws.rowCount || 20000)) || 0, 30000);
+                cols = Math.min((ws.getColCount ? ws.getColCount() : (ws.colCount || ws.columnCount || 40)) || 0, 80);
               } catch (e) { continue; }
               for (var r = 0; r < rows && hits.length < 5; r++) {
                 // 只搜 A 列（车架号列），其它列不搜。
@@ -1045,33 +1224,31 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
               if (truncated) break;
             }
           }
-          // 命中后尽力内部定位：只调选中/激活类方法，不改数据。
-          var located = false;
+          // 命中后在手机版内定位 A 列行（内部选中/canvas 滚动）。
           if (hits.length) {
-            var h0 = hits[0];
-            var ws0 = null;
-            ordered.forEach(function (w) {
-              try { if (String(w.getSheetName()) === h0.sheet) ws0 = w; } catch (e) {}
-            });
-            var tries = [];
-            try { if (wb.worksheetManager.setActiveSheet && ws0) tries.push(function () { wb.worksheetManager.setActiveSheet(ws0.getSheetId()); }); } catch (e) {}
-            try { if (wb.worksheetManager.activateSheet && ws0) tries.push(function () { wb.worksheetManager.activateSheet(ws0.getSheetId()); }); } catch (e) {}
-            try { if (ws0 && ws0.setActiveCell) tries.push(function () { ws0.setActiveCell(h0.row, h0.col); }); } catch (e) {}
-            try { if (ws0 && ws0.selectCell) tries.push(function () { ws0.selectCell(h0.row, h0.col); }); } catch (e) {}
-            try { if (ws0 && ws0.setSelection) tries.push(function () { ws0.setSelection(h0.row, h0.col, h0.row, h0.col); }); } catch (e) {}
-            tries.forEach(function (fn) {
-              try { fn(); located = true; } catch (e) {}
-            });
-            h0.located = located;
+            var loc = locateCell(app, hits[0].sheet, hits[0].row, hits[0].col);
+            hits[0].located = loc.located;
+            hits[0].locateVia = loc.via;
           }
           return JSON.stringify({available: true, sheets: list.length,
             scanned: scanned, truncated: truncated, canvas: c2.canvas, hits: hits});
         }
         if (STAGE === 'gotocell') {
           // VIN 参数此时是「单元格号|工作表名」：先点工作表标签，
-          // 再往名称框填单元格号回车定位（电脑版公式栏左边）。
+          // 再手机版内定位（内部模型选中/canvas 滚动），名称框
+          // 只作最后兜底（手机版一般没有）。
           var parts = VIN.split('|');
           var ref = parts[0], sheetName2 = parts.slice(1).join('|');
+          var refM = ref.match(/^([A-Za-z]+)([0-9]+)$/);
+          var refRow = refM ? parseInt(refM[2], 10) - 1 : -1;
+          var refCol = 0;
+          if (refM) {
+            var letters = refM[1].toUpperCase();
+            for (var li = 0; li < letters.length; li++) {
+              refCol = refCol * 26 + (letters.charCodeAt(li) - 64);
+            }
+            refCol -= 1;
+          }
           if (sheetName2) {
             var bestTab = null, bestTabArea = 1e18;
             docs().forEach(function (win) {
@@ -1087,6 +1264,14 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
               } catch (e) {}
             });
             if (bestTab) { try { bestTab.click(); } catch (e) {} }
+          }
+          // 手机版没有名称框：先内部模型/canvas 定位 A 列行，
+          // 定位到就不再找名称框；没定位到才试名称框兜底。
+          if (refRow >= 0) {
+            var loc2 = locateCell(spreadsheetApp(), sheetName2, refRow, refCol);
+            if (loc2.located) {
+              return JSON.stringify({filled: true, via: loc2.via, verified: loc2.verified});
+            }
           }
           var bestBox2 = null, bestScore2 = -1, bestWin2 = null;
           docs().forEach(function (win) {
@@ -1735,7 +1920,7 @@ extension YuDiaoBiaoWebViewModel: WKNavigationDelegate, WKUIDelegate {
         applyBarsState()
         checkLoginState()
         scheduleBlankCheck()
-        // 扫码搜索自动切电脑版后等这次加载完再继续查找。
+        // 扫码搜索切回手机版后等这次加载完再继续查找。
         if let pending = pendingScanReady {
             pendingScanReady = nil
             pending()
@@ -1931,7 +2116,7 @@ struct YuDiaoBiaoContentView: View, Equatable {
     @StateObject private var model = YuDiaoBiaoWebViewModel()
     @State private var showDiagnose = false
     @State private var diagnoseText = ""
-    /// 扫码搜索（1.7.54）：扫 VIN 后自动切电脑版在表内查找定位。
+    /// 扫码搜索（1.7.55）：扫 VIN 后在手机版内查找定位，不打开电脑版。
     @State private var showingScanSearchScanner = false
     @State private var showInvalidVinAlert = false
 
