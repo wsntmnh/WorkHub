@@ -595,11 +595,11 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
         // 第④路：名称框/定位输入，填完看结果，确认不到就报诊断。
         func tryNameBox() {
-            runScanSearchStage("namebox", vin: vin) { r in
+            self.runScanSearchStage("namebox", vin: vin) { r in
                 if r["filled"] as? Bool == true {
                     lines.append("④名称框/定位：已填入（\(r["desc"] as? String ?? "")），等确认")
                     after(0.9) {
-                        runScanSearchStage("checkresult", vin: vin) { c in
+                        self.runScanSearchStage("checkresult", vin: vin) { c in
                             if c["verdict"] as? String == "found" {
                                 finish(toast: "找到：已定位（\(c["detail"] as? String ?? "定位框")）")
                             } else {
@@ -618,7 +618,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         // 确认不到才走下一路。
         func checkAfterFill(route: String, next: @escaping () -> Void) {
             after(0.9) {
-                runScanSearchStage("checkresult", vin: vin) { c in
+                self.runScanSearchStage("checkresult", vin: vin) { c in
                     let verdict = c["verdict"] as? String ?? "unknown"
                     let detail = c["detail"] as? String ?? ""
                     if verdict == "found" {
@@ -633,7 +633,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
             }
         }
         func tryFillFindBox(route: String, next: @escaping () -> Void) {
-            runScanSearchStage("fillfind", vin: vin) { r in
+            self.runScanSearchStage("fillfind", vin: vin) { r in
                 if r["filled"] as? Bool == true {
                     findBoxAppeared = true
                     checkAfterFill(route: route, next: next)
@@ -645,7 +645,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
         // 第③路：点页面里的「查找/搜索」入口，再填出现的查找框。
         func tryClickMenu() {
-            runScanSearchStage("clickmenu", vin: vin) { r in
+            self.runScanSearchStage("clickmenu", vin: vin) { r in
                 if r["clicked"] as? Bool == true {
                     after(0.7) { tryFillFindBox(route: "③点查找入口", next: tryNameBox) }
                 } else {
@@ -656,10 +656,10 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
         }
         // 第②路：合成 Ctrl+F，查找框没出现再试 Cmd+F。
         func tryFindShortcut() {
-            runScanSearchStage("ctrlf", vin: vin) { _ in
+            self.runScanSearchStage("ctrlf", vin: vin) { _ in
                 after(0.7) {
                     tryFillFindBox(route: "②Ctrl+F 查找框") {
-                        runScanSearchStage("metaf", vin: vin) { _ in
+                        self.runScanSearchStage("metaf", vin: vin) { _ in
                             after(0.7) { tryFillFindBox(route: "②Cmd+F 查找框", next: tryClickMenu) }
                         }
                     }
@@ -667,7 +667,7 @@ final class YuDiaoBiaoWebViewModel: NSObject, ObservableObject {
             }
         }
         // 第①路：DOM 文本查找（完整 VIN，找不到再试后 6 位）。
-        runScanSearchStage("dom", vin: vin) { r in
+        self.runScanSearchStage("dom", vin: vin) { r in
             canvasCount = num(r, "canvas")
             domHits = num(r, "found")
             if domHits > 0 {
