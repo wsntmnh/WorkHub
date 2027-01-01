@@ -119,6 +119,10 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
             "\(fmt.string(from: $0.date))\t\($0.vin)\t后6位:\($0.last6)\t\($0.page)\t\($0.method)"
         }.joined(separator: "\n")
     }
+    /// 重复扫码提醒（1.7.51）：扫到本地记录里已有的完整 VIN 时
+    /// 先弹之前数据，点继续才走原流程，点取消不填不确认。
+    @Published var duplicateVinPrompt: DuplicateVinPrompt?
+    private var pendingDuplicateScan: (value: String, method: String)?
     @Published var autoFillEnabled: Bool {
         didSet { UserDefaults.standard.set(autoFillEnabled, forKey: "vwms.autofill.enabled") }
     }
@@ -409,13 +413,20 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
           return '';
         })()
         """
+        // 先同步记下（页面名随后补）：紧接着再扫同一辆时
+        // 重复对比能立刻查到本次，不等网页标题回读。
+        let recordId = UUID()
+        scanRecords.insert(
+            ScanRecord(id: recordId, vin: vin, last6: last6,
+                       date: Date(), page: "未知页面", method: method), at: 0)
+        saveScanRecords()
         webView.evaluateJavaScript(js) { [weak self] result, _ in
             DispatchQueue.main.async {
-                guard let self else { return }
-                let page = (result as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "未知页面"
-                self.scanRecords.insert(
-                    ScanRecord(id: UUID(), vin: vin, last6: last6,
-                               date: Date(), page: page, method: method), at: 0)
+                guard let self,
+                      let page = (result as? String).flatMap({ $0.isEmpty ? nil : $0 }),
+                      let idx = self.scanRecords.firstIndex(where: { $0.id == recordId })
+                else { return }
+                self.scanRecords[idx].page = page
                 self.saveScanRecords()
             }
         }
@@ -431,6 +442,51 @@ final class VWMSWebViewModel: NSObject, ObservableObject {
     /// 系统里只要车架号后 6 位：扫码结果取最后 6 位填入，
     /// 剪贴板和提示也都是这后 6 位；结果不足 6 位则原样填入。
     func fillScannedValue(_ rawValue: String, method: String = "条码") {
+        // 重复扫码拦截（1.7.51，只在扫码入口）：对比本机上汽+
+        // 鸿讯扫码记录，已有相同完整 VIN 先弹之前数据，暂停
+        // 填入/确认/记录/复制；继续才走下面原流程，取消全不做。
+        // 自动链内部再次填入不经过这里，不会重复弹。
+        if let prompt = DuplicateVinCheck.prompt(
+            forScannedValue: rawValue, currentSource: "上汽仓储",
+            currentRecords: scanRecords.map {
+                (id: $0.id, vin: $0.vin, page: $0.page,
+                 method: $0.method, date: $0.date)
+            }) {
+            pendingDuplicateScan = (rawValue, method)
+            duplicateVinPrompt = prompt
+            return
+        }
+        fillScannedValueAfterDuplicateCheck(rawValue, method: method)
+    }
+
+    /// 重复提醒点「继续」：走原扫码流程（填后 6 位/确认/进驳运）。
+    func continueDuplicateScan() {
+        guard let pending = pendingDuplicateScan else {
+            duplicateVinPrompt = nil
+            return
+        }
+        pendingDuplicateScan = nil
+        duplicateVinPrompt = nil
+        // 等弹窗收起再填入（与扫码页关闭后 0.35 秒填入一致），
+        // 填入/确认发生在用户看得见的原页面上。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.fillScannedValueAfterDuplicateCheck(
+                pending.value, method: pending.method)
+        }
+    }
+
+    /// 重复提醒点「取消」：不填、不确认、不记本次记录，返回
+    /// 原页面；清扫码前聚焦标记，免得下次扫码填回旧框。
+    func cancelDuplicateScan() {
+        pendingDuplicateScan = nil
+        duplicateVinPrompt = nil
+        webView.evaluateJavaScript(
+            "document.querySelectorAll('[data-vwms-target]').forEach(function(e){e.removeAttribute('data-vwms-target');});",
+            completionHandler: nil)
+    }
+
+    private func fillScannedValueAfterDuplicateCheck(
+        _ rawValue: String, method: String = "条码") {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = trimmed.count > 6 ? String(trimmed.suffix(6)) : trimmed
         // 完整 VIN 只用于弹窗/列表比对（填入仍后 6 位）：从扫描结果
@@ -3646,6 +3702,12 @@ struct VWMSContentView: View, Equatable {
         }
         .sheet(isPresented: $showingRecords) {
             recordsSheet
+        }
+        .sheet(item: $model.duplicateVinPrompt) { prompt in
+            DuplicateVinPromptView(
+                prompt: prompt,
+                onContinue: { model.continueDuplicateScan() },
+                onCancel: { model.cancelDuplicateScan() })
         }
         .alert("打开外部链接？",
                isPresented: Binding(
